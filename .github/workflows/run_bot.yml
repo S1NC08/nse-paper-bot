@@ -23,7 +23,7 @@ jobs:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           MPIN: ${{ secrets.MPIN }}
           TOTP_SECRET: ${{ secrets.TOTP_SECRET }}
-        run: python angel_paper_bot.py
+        run: python -u angel_paper_bot.py
       - name: Save Trade Report
         uses: actions/upload-artifact@v4
         if: always()
