@@ -1,0 +1,32 @@
+name: Intraday Paper Bot
+
+on:
+  schedule:
+    # 03:40 UTC = 09:10 AM IST (Monday to Friday)
+    - cron: '40 3 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 380
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install smartapi-python pyotp logzero websocket-client pandas
+      - name: Run Paper Bot
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          MPIN: ${{ secrets.MPIN }}
+          TOTP_SECRET: ${{ secrets.TOTP_SECRET }}
+        run: python angel_paper_bot.py
+      - name: Save Trade Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intraday-report-${{ github.run_number }}
+          path: angel_intraday_report.csv
