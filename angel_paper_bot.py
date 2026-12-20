@@ -49,7 +49,7 @@ CONFIG: Dict[str, Any] = {
     # --- Watchlist (22 Liquid Large-Cap & F&O Midcap NSE Equities) ---
     "WATCHLIST_SYMBOLS": [
         # Original 14 Large / High-Beta Names
-        "TATAMOTORS",
+        "TMPV",
         "ADANIENT",
         "TRENT",
         "BAJFINANCE",
@@ -63,6 +63,7 @@ CONFIG: Dict[str, Any] = {
         "TATASTEEL",
         "HINDALCO",
         "BEL",
+        "TMCV",
         # 8 Liquid F&O Midcaps across distinct sectors
         "BHEL",
         "DIXON",
@@ -77,7 +78,8 @@ CONFIG: Dict[str, Any] = {
         "ETERNAL": ["ETERNAL", "ZOMATO"],
     },
     "SECTOR_MAP": {
-        "TATAMOTORS": "AUTO",
+        "TMPV": "AUTO",
+        "TMCV": "AUTO",
         "M&M": "AUTO",
         "ASHOKLEY": "AUTO",
         "SBIN": "BANKING",
@@ -170,7 +172,7 @@ CONFIG: Dict[str, Any] = {
 
     # --- Operational Settings ---
     "SCRIP_MASTER_URL": "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
-    "HIST_API_SLEEP_SEC": 0.40,            # Safe pacing (< 3 req/sec Angel One Historical API cap)
+    "HIST_API_SLEEP_SEC": 0.85,            # Safe pacing (< 3 req/sec Angel One Historical API cap)
     "WS_RECONNECT_BASE_DELAY_SEC": 3,
     "WS_RECONNECT_MAX_DELAY_SEC": 30,
     "WATCHDOG_POLL_SEC": 2,
@@ -356,6 +358,10 @@ def default_state() -> Dict[str, Any]:
     init_cap = float(CONFIG["INITIAL_CAPITAL"])
     return {
         "last_session_date": "",
+        "rvol_cache": {
+            "updated_date": "",
+            "baselines": {},
+        },
         "strategies": {
             strat: {
                 "starting_capital": init_cap,
@@ -383,6 +389,10 @@ def load_paper_state(path: str) -> Dict[str, Any]:
         if not isinstance(loaded, dict):
             return base
         base["last_session_date"] = str(loaded.get("last_session_date", ""))
+        if isinstance(loaded.get("rvol_cache"), dict):
+            base["rvol_cache"]["updated_date"] = str(loaded["rvol_cache"].get("updated_date", ""))
+            if isinstance(loaded["rvol_cache"].get("baselines"), dict):
+                base["rvol_cache"]["baselines"] = loaded["rvol_cache"]["baselines"]
         loaded_strats = loaded.get("strategies", {})
         for strat in STRATEGIES:
             if strat in loaded_strats and isinstance(loaded_strats[strat], dict):
@@ -1091,48 +1101,94 @@ class DualStrategyEngine:
             return dt.replace(tzinfo=IST)
         return dt.astimezone(IST)
 
+    @staticmethod
+    def _is_rate_limit_error(text: str) -> bool:
+        low = text.lower()
+        return "access rate" in low or "403" in low or "too many" in low
+
     def fetch_historical_rvol_baselines(self) -> None:
         if not CONFIG["ENABLE_IN_PLAY_RANKING"]:
             return
 
         today_date = now_ist().date()
+        cache = self.paper_state.get("rvol_cache", {})
+        cached_date_str = cache.get("updated_date", "")
+        cached_baselines = cache.get("baselines", {})
+
+        # Reuse cached RVOL baselines if updated within the last 6 days and all symbols are present
+        if cached_date_str:
+            try:
+                cached_dt = datetime.strptime(cached_date_str, "%Y-%m-%d").date()
+                if (today_date - cached_dt).days < 7 and all(
+                    sym in cached_baselines for sym in self.watchlist.values()
+                ):
+                    with self.lock:
+                        for tok, sym in self.watchlist.items():
+                            self.orb_data[tok].avg_hist_orb_volume = float(cached_baselines[sym])
+                    log(f"Loaded cached 5-day RVOL baselines from paper_state.json (updated {cached_date_str}).")
+                    return
+            except ValueError:
+                pass
+
         from_date = (today_date - timedelta(days=14)).strftime("%Y-%m-%d")
         to_date = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
         lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
 
         log(f"Fetching {lookback}-day 09:15-09:30 volume baselines for {len(self.watchlist)} stocks...")
+        new_baselines: Dict[str, float] = dict(cached_baselines)
+
         for tok, sym in self.watchlist.items():
-            try:
-                params = {
-                    "exchange": "NSE",
-                    "symboltoken": tok,
-                    "interval": "FIVE_MINUTE",
-                    "fromdate": f"{from_date} 09:15",
-                    "todate": f"{to_date} 09:30",
-                }
-                res = self.session_mgr.smart_api.getCandleData(params)
-                candles = (res or {}).get("data") or []
+            for attempt in range(3):
+                try:
+                    params = {
+                        "exchange": "NSE",
+                        "symboltoken": tok,
+                        "interval": "FIVE_MINUTE",
+                        "fromdate": f"{from_date} 09:15",
+                        "todate": f"{to_date} 09:30",
+                    }
+                    res = self.session_mgr.smart_api.getCandleData(params)
+                    msg = str((res or {}).get("message", ""))
+                    if self._is_rate_limit_error(msg):
+                        raise RuntimeError(msg)
 
-                daily_orb_vols: Dict[Any, int] = {}
-                for c in candles:
-                    cdt = self._parse_candle_time_ist(c[0])
-                    if cdt.date() < today_date and dtime(9, 15) <= cdt.time() < dtime(9, 30):
-                        daily_orb_vols[cdt.date()] = daily_orb_vols.get(cdt.date(), 0) + int(c[5])
+                    candles = (res or {}).get("data") or []
+                    daily_orb_vols: Dict[Any, int] = {}
+                    for c in candles:
+                        cdt = self._parse_candle_time_ist(c[0])
+                        if cdt.date() < today_date and dtime(9, 15) <= cdt.time() < dtime(9, 30):
+                            daily_orb_vols[cdt.date()] = daily_orb_vols.get(cdt.date(), 0) + int(c[5])
 
-                recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
-                if recent_dates:
-                    avg_vol = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
-                    with self.lock:
-                        self.orb_data[tok].avg_hist_orb_volume = avg_vol
-                time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
-            except Exception as exc:
-                log(f"RVOL baseline fetch warning for {sym}: {exc}")
+                    recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
+                    if recent_dates:
+                        avg_vol = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
+                        with self.lock:
+                            self.orb_data[tok].avg_hist_orb_volume = avg_vol
+                        new_baselines[sym] = round(avg_vol, 2)
+                    time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+                    break
+                except Exception as exc:
+                    if self._is_rate_limit_error(str(exc)) and attempt < 2:
+                        wait_s = 12 * (attempt + 1)
+                        log(f"RVOL rate-limited on {sym}; cooling down {wait_s}s before retry...")
+                        time.sleep(wait_s)
+                    else:
+                        log(f"RVOL baseline fetch warning for {sym}: {exc}")
+                        time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+                        break
+
+        if new_baselines:
+            self.paper_state["rvol_cache"] = {
+                "updated_date": today_date.strftime("%Y-%m-%d"),
+                "baselines": new_baselines,
+            }
+            save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
 
     def _backfill_single_orb(self, tok: str, orb: ORBState) -> None:
         today_dt = now_ist().date()
         today_str = today_dt.strftime("%Y-%m-%d")
 
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 params = {
                     "exchange": "NSE",
@@ -1142,8 +1198,11 @@ class DualStrategyEngine:
                     "todate": f"{today_str} 09:30",
                 }
                 res = self.session_mgr.smart_api.getCandleData(params)
-                candles = (res or {}).get("data") or []
+                msg = str((res or {}).get("message", ""))
+                if self._is_rate_limit_error(msg):
+                    raise RuntimeError(msg)
 
+                candles = (res or {}).get("data") or []
                 valid_candles = []
                 for c in candles:
                     cdt = self._parse_candle_time_ist(c[0])
@@ -1161,10 +1220,16 @@ class DualStrategyEngine:
                         orb.orb_volume = sum(int(c[5]) for _, c in valid_candles)
                         orb.locked = True
                     return
+                time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
             except Exception as exc:
-                if attempt == 1:
+                if self._is_rate_limit_error(str(exc)) and attempt < 2:
+                    wait_s = 12 * (attempt + 1)
+                    log(f"ORB rate-limited on {orb.symbol}; cooling down {wait_s}s before retry...")
+                    time.sleep(wait_s)
+                elif attempt == 2:
                     log(f"ORB backfill failed for {orb.symbol}: {exc}")
-            time.sleep(CONFIG["HIST_API_SLEEP_SEC"] * (attempt + 1))
+                else:
+                    time.sleep(CONFIG["HIST_API_SLEEP_SEC"] * (attempt + 1))
 
         with self.lock:
             if orb.high > 0 and orb.low < float("inf"):
