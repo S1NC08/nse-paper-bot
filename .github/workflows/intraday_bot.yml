@@ -3,9 +3,11 @@ name: Intraday Paper Bot
 on:
   schedule:
     # 03:50 UTC = 09:20 AM IST (Mon-Fri). Fits 09:20 -> 15:10 IST cleanly inside GitHub's 360-min hard limit.
-    # Any cron jitter or late start is automatically covered by the strict < 09:30 ORB backfill
     - cron: '50 3 * * 1-5'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   trade:
@@ -24,15 +26,31 @@ jobs:
       - name: Install dependencies
         run: pip install --no-cache-dir smartapi-python pyotp logzero websocket-client requests
 
-      - name: Run Intraday Paper Bot
+      - name: Run Dual-Strategy Intraday Paper Bot
         env:
           API_KEY: ${{ secrets.API_KEY }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           MPIN: ${{ secrets.MPIN }}
           TOTP_SECRET: ${{ secrets.TOTP_SECRET }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python -u angel_paper_bot.py
 
-      - name: Upload Trade & Skipped Signal Reports
+      - name: Commit Updated State & Master Ledger
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          [ -f paper_state.json ] && git add paper_state.json
+          [ -f master_ledger.csv ] && git add master_ledger.csv
+          if ! git diff --staged --quiet; then
+            git commit -m "Update paper trading state & ledger ($(date -u +'%Y-%m-%d'))"
+            git push origin HEAD
+          else
+            echo "No state or ledger changes to commit."
+          fi
+
+      - name: Upload Daily Reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -40,4 +58,6 @@ jobs:
           path: |
             angel_intraday_report.csv
             skipped_signals.csv
+            paper_state.json
+            master_ledger.csv
           if-no-files-found: warn
