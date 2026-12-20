@@ -1,12 +1,17 @@
 """
-Angel One SmartAPI Intraday ORB Paper-Trading Bot (NSE Cash / F&O Liquid Equities)
+Angel One SmartAPI Dual-Strategy Intraday Paper-Trading Bot
+Strategies:
+  1. ORB            (15-min Opening Range Breakout — Momentum)
+  2. VWAP_REVERSION (Intraday Overextension Fade back to Live VWAP — Mean Reversion)
+
 Strictly PAPER TRADING ONLY — zero live order placement calls.
+Single SmartAPI login + single Mode 2 WebSocket feeding two isolated paper books.
 """
 
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta, timezone
 import json
 import math
@@ -16,6 +21,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.error
 import urllib.request
 
 import pyotp
@@ -26,17 +32,23 @@ from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 # STRATEGY & EXECUTION CONFIGURATION
 # =============================================================================
 CONFIG: Dict[str, Any] = {
-    # --- Capital & Position Sizing ---
-    "CAPITAL": 100_000.0,
-    "RISK_PER_TRADE_PCT": 0.01,            # 1.0% capital risked per trade
-    "MAX_NOTIONAL_PCT_PER_STOCK": 0.25,    # Max 25% of capital per position (before MIS multiplier)
-    "USE_MIS_LEVERAGE": False,             # Set True to enable 5x intraday MIS margin sizing
+    # --- Capital, Compounding & Position Sizing (Per Strategy) ---
+    "INITIAL_CAPITAL": 100_000.0,
+    "RISK_PER_TRADE_PCT": 0.01,            # 1.0% of current strategy balance risked per trade
+    "MAX_NOTIONAL_PCT_PER_STOCK": 0.33,    # Max 33% of current balance per slot (~₹33k at ₹1L)
+    "USE_MIS_LEVERAGE": False,             # Set True to enable intraday MIS margin multiplier
     "MIS_LEVERAGE_MULTIPLIER": 5.0,
-    "MAX_OPEN_POSITIONS": 4,
-    "MAX_TRADES_PER_SYMBOL": 1,
+    "MAX_OPEN_POSITIONS": 3,               # 3 concurrent slots per strategy
+    "MAX_POSITIONS_PER_SECTOR": 1,         # Max 1 open trade per sector per strategy
 
-    # --- Watchlist & 09:30 AM "Stocks in Play" Ranking ---
+    # --- Per-Strategy Trade Limits ---
+    "ORB_MAX_TRADES_PER_SYMBOL": 1,
+    "REV_MAX_TRADES_PER_SYMBOL": 2,        # Allow up to 2 fades per stock/day for mean reversion
+    "REV_SYMBOL_COOLDOWN_SEC": 900,        # 15-min cooldown before re-entering same stock in REV
+
+    # --- Watchlist (22 Liquid Large-Cap & F&O Midcap NSE Equities) ---
     "WATCHLIST_SYMBOLS": [
+        # Original 14 Large / High-Beta Names
         "TATAMOTORS",
         "ADANIENT",
         "TRENT",
@@ -51,46 +63,92 @@ CONFIG: Dict[str, Any] = {
         "TATASTEEL",
         "HINDALCO",
         "BEL",
+        # 8 Liquid F&O Midcaps across distinct sectors
+        "BHEL",
+        "DIXON",
+        "VOLTAS",
+        "POLYCAB",
+        "PERSISTENT",
+        "INDHOTEL",
+        "ASHOKLEY",
+        "FEDERALBNK",
     ],
     "SYMBOL_ALIASES": {
         "ETERNAL": ["ETERNAL", "ZOMATO"],
     },
+    "SECTOR_MAP": {
+        "TATAMOTORS": "AUTO",
+        "M&M": "AUTO",
+        "ASHOKLEY": "AUTO",
+        "SBIN": "BANKING",
+        "AXISBANK": "BANKING",
+        "FEDERALBNK": "BANKING",
+        "BAJFINANCE": "NBFC",
+        "JSWSTEEL": "METALS",
+        "TATASTEEL": "METALS",
+        "HINDALCO": "METALS",
+        "ADANIENT": "CONGLOMERATE",
+        "TRENT": "RETAIL",
+        "DLF": "REALTY",
+        "INDIGO": "AVIATION",
+        "ETERNAL": "NEW_AGE",
+        "ZOMATO": "NEW_AGE",
+        "BEL": "DEFENCE",
+        "BHEL": "CAPITAL_GOODS",
+        "DIXON": "CONSUMER_TECH",
+        "VOLTAS": "CONSUMER_DURABLES",
+        "POLYCAB": "ELECTRICALS",
+        "PERSISTENT": "IT",
+        "INDHOTEL": "HOSPITALITY",
+    },
     "ENABLE_IN_PLAY_RANKING": True,
-    "TOP_N_IN_PLAY": 8,                    # Focus capital on top N ranked stocks at 09:30 AM
+    "TOP_N_IN_PLAY": 10,                   # ORB focuses on top 10 ranked stocks; REV scans all 22
     "RVOL_LOOKBACK_DAYS": 5,               # Prior trading days for 09:15-09:30 average volume
 
     # --- Session Timings (IST) ---
     "MARKET_OPEN_TIME": dtime(9, 15),
     "ORB_END_TIME": dtime(9, 30),
     "ORB_BACKFILL_DELAY_SEC": 5,           # Wait until 09:30:05 so 09:25 bar finalizes on server
-    "ENTRY_CUTOFF_TIME": dtime(13, 0),     # Block new entries after 13:00 IST
+    "ORB_ENTRY_CUTOFF_TIME": dtime(13, 0), # Block new ORB entries after 13:00 IST
+    "REV_START_TIME": dtime(9, 35),        # Let VWAP & RSI(14) stabilize before fading
+    "REV_ENTRY_CUTOFF_TIME": dtime(14, 15),# Block new REV entries after 14:15 IST (55-min runway)
     "SQUARE_OFF_TIME": dtime(15, 10),      # Forced square-off & clean exit at 15:10 IST
 
-    # --- Confirmation Filters ---
+    # --- Strategy A: ORB Confirmation & Exit Rules ---
     "ORB_MIN_RANGE_PCT": 0.0035,           # Skip dead chop (< 0.35% 15-min range)
     "ORB_MAX_RANGE_PCT": 0.0180,           # Skip exhausted moves (> 1.80% 15-min range)
     "BREAKOUT_BUFFER_PCT": 0.0010,         # 0.10% buffer beyond ORB High/Low
     "REQUIRE_VWAP_ALIGNMENT": True,        # Price > VWAP for longs, Price < VWAP for shorts
     "REQUIRE_CANDLE_CLOSE": True,          # Confirm breakout on closed synthetic candle
-    "CONFIRMATION_CANDLE_MINUTES": 1,      # 1-min (or 5-min) synthetic candle confirmation
+    "CONFIRMATION_CANDLE_MINUTES": 1,      # 1-min synthetic candle confirmation
+    "TIGHT_ORB_FULL_SL_THRESHOLD_PCT": 0.0080,
+    "SL_MIN_PCT": 0.0050,                  # Clamp initial ORB SL distance >= 0.50%
+    "SL_MAX_PCT": 0.0120,                  # Clamp initial ORB SL distance <= 1.20%
+    "BREAKEVEN_TRIGGER_R": 1.0,            # Move ORB SL to breakeven (+ buffer) at +1.0R
+    "TRAIL_TRIGGER_R": 1.5,                # Start dynamic trailing stop above +1.5R
+    "TRAIL_PCT": 0.0065,                   # Trail 0.65% behind running high/low
+    "TRAIL_EXIT_ON_VWAP_CROSS": True,      # While trailing, exit on confirmed candle cross of VWAP
+
+    # --- Strategy B: VWAP Mean Reversion Rules ---
+    "REV_RSI_PERIOD": 14,                  # 1-minute Wilder RSI period
+    "REV_MIN_VWAP_DIST_PCT": 0.0085,       # Require >= 0.85% stretch away from live VWAP
+    "REV_RSI_OVERBOUGHT": 70.0,            # Short fade requires RSI >= 70
+    "REV_RSI_OVERSOLD": 30.0,              # Long fade requires RSI <= 30
+    "REV_NIFTY_MAX_TREND_PCT": 0.0075,     # Skip counter-trend fades if Nifty > 0.75% from VWAP/TWAP
+    "REV_SL_EXTREME_BUFFER_PCT": 0.0010,   # Place SL 0.10% beyond reversal candle extreme
+    "REV_SL_MIN_PCT": 0.0050,              # Clamp REV SL >= 0.50%
+    "REV_SL_MAX_PCT": 0.0090,              # Clamp REV SL <= 0.90%
+    "REV_BE_PROGRESS_PCT": 0.60,           # Move SL to breakeven once 60% back toward VWAP
 
     # --- Nifty 50 Index Regime Filter ---
     "USE_NIFTY_REGIME_FILTER": True,
     "NIFTY_TOKEN": "99926000",
-    "NIFTY_STRICT_ORB": False,             # False: > ORB Mid & VWAP/TWAP | True: > ORB High / < ORB Low
+    "NIFTY_STRICT_ORB": False,
 
-    # --- Structure-Based Stop-Loss & Dynamic Trailing ---
-    "TIGHT_ORB_FULL_SL_THRESHOLD_PCT": 0.0080,  # Use opposite ORB boundary if <= 0.8% away, else ORB midpoint
-    "SL_MIN_PCT": 0.0050,                  # Clamp initial SL distance >= 0.50%
-    "SL_MAX_PCT": 0.0120,                  # Clamp initial SL distance <= 1.20%
-    "BREAKEVEN_TRIGGER_R": 1.0,            # Move SL to breakeven (+ charges/slippage buffer) at +1R
-    "TRAIL_TRIGGER_R": 1.5,                # Start dynamic trailing stop above +1.5R
-    "TRAIL_PCT": 0.0065,                   # Trail 0.65% behind running high/low
-    "TRAIL_EXIT_ON_VWAP_CROSS": True,      # While in trailing mode, exit on confirmed candle close across VWAP
-
-    # --- Daily Circuit Breaker ---
-    "DAILY_MAX_DRAWDOWN_PCT": 0.025,       # Halt new entries if realized + unrealized P&L <= -2.5%
+    # --- Daily Circuit Breaker (Independent Per Strategy) ---
+    "DAILY_MAX_DRAWDOWN_PCT": 0.025,       # -2.5% of strategy starting-day balance
     "MAX_CONSECUTIVE_LOSSES": 3,           # Halt new entries after 3 consecutive stop-outs
+    "CIRCUIT_BREAKER_HARD_SQUARE_OFF": True,  # True: -2.5% breach immediately closes open trades on that strategy
 
     # --- Realistic NSE Intraday Costs & Slippage (Angel One) ---
     "SLIPPAGE_PCT": 0.0005,                # 0.05% per side on market fills
@@ -101,23 +159,34 @@ CONFIG: Dict[str, Any] = {
     "STAMP_DUTY_BUY_PCT": 0.00003,         # 0.003% on buy-side turnover
     "GST_PCT": 0.18,                       # 18% GST on brokerage + exchange txn + SEBI fees
 
-    # --- Output & Operational Settings ---
+    # --- Persistence, Reports & Notifications ---
+    "STATE_FILE": "paper_state.json",
+    "MASTER_LEDGER_CSV": "master_ledger.csv",
     "TRADE_REPORT_CSV": "angel_intraday_report.csv",
     "SKIPPED_SIGNALS_CSV": "skipped_signals.csv",
+    "DISCORD_NOTIFY_ON_EXIT": True,        # Ping Discord on every closed trade (not entries)
+    "DISCORD_NOTIFY_ON_EOD": True,         # Send 15:10 IST head-to-head EOD summary embed
+    "DISCORD_NOTIFY_ON_CIRCUIT_BREAKER": True,
+
+    # --- Operational Settings ---
     "SCRIP_MASTER_URL": "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
-    "HIST_API_SLEEP_SEC": 0.35,
+    "HIST_API_SLEEP_SEC": 0.40,            # Safe pacing (< 3 req/sec Angel One Historical API cap)
     "WS_RECONNECT_BASE_DELAY_SEC": 3,
     "WS_RECONNECT_MAX_DELAY_SEC": 30,
     "WATCHDOG_POLL_SEC": 2,
-    "SKIP_LOG_COOLDOWN_SEC": 300,          # Deduplicate repeated dynamic skip logs per 5 min
+    "SKIP_LOG_COOLDOWN_SEC": 300,
 }
 
 IST = timezone(timedelta(hours=5, minutes=30))
+STRATEGIES = ("ORB", "VWAP_REVERSION")
 
 TRADE_CSV_FIELDS = [
+    "session_date",
+    "strategy",
     "entry_time",
     "exit_time",
     "symbol",
+    "sector",
     "side",
     "qty",
     "raw_entry",
@@ -140,6 +209,7 @@ TRADE_CSV_FIELDS = [
 
 SKIPPED_CSV_FIELDS = [
     "timestamp",
+    "strategy",
     "symbol",
     "side",
     "ltp",
@@ -162,10 +232,180 @@ def log(msg: str) -> None:
 
 
 # =============================================================================
+# DISCORD WEBHOOK NOTIFIER (ZERO EXTRA DEPENDENCIES)
+# =============================================================================
+class DiscordNotifier:
+    def __init__(self, webhook_url: str) -> None:
+        self.webhook_url = webhook_url.strip()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.webhook_url)
+
+    def _post(self, payload: Dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        try:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                self.webhook_url,
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "AngelPaperBot/2.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except Exception as exc:
+            log(f"Discord webhook warning: {exc}")
+
+    def send_async(self, payload: Dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        threading.Thread(target=self._post, args=(payload,), daemon=True).start()
+
+    def send_sync(self, payload: Dict[str, Any]) -> None:
+        self._post(payload)
+
+    def notify_trade_exit(self, rec: Dict[str, Any], running_balance: float) -> None:
+        if not self.enabled or not CONFIG["DISCORD_NOTIFY_ON_EXIT"]:
+            return
+        net = rec["net_pnl"]
+        color = 0x2ECC71 if net > 0 else (0xE74C3C if net < 0 else 0x95A5A6)
+        sign_emoji = "🟢" if net > 0 else ("🔴" if net < 0 else "⚪")
+        embed = {
+            "title": f"{sign_emoji} [{rec['strategy']}] EXIT {rec['side']} — {rec['symbol']}",
+            "color": color,
+            "fields": [
+                {"name": "Net P&L", "value": f"**₹{net:+,.2f}** ({rec['r_multiple']:+.2f}R)", "inline": True},
+                {"name": "Reason", "value": rec["reason"], "inline": True},
+                {"name": "Qty / Sector", "value": f"{rec['qty']} ({rec['sector']})", "inline": True},
+                {"name": "Entry -> Exit Fill", "value": f"₹{rec['entry_fill']:.2f} → ₹{rec['exit_fill']:.2f}", "inline": True},
+                {"name": "Friction (Chg + Slip)", "value": f"₹{rec['total_charges']:.2f} + ₹{rec['slippage_cost']:.2f}", "inline": True},
+                {"name": f"{rec['strategy']} Balance", "value": f"₹{running_balance:,.2f}", "inline": True},
+            ],
+            "footer": {"text": f"Closed at {rec['exit_time']} IST"},
+        }
+        self.send_async({"embeds": [embed]})
+
+    def notify_circuit_breaker(self, strategy: str, reason: str, hard_sq: bool) -> None:
+        if not self.enabled or not CONFIG["DISCORD_NOTIFY_ON_CIRCUIT_BREAKER"]:
+            return
+        action = "Open positions squared off & new entries halted." if hard_sq else "New entries halted for today."
+        embed = {
+            "title": f"⚠️ [{strategy}] CIRCUIT BREAKER TRIGGERED",
+            "description": f"{reason}\n**Action:** {action}",
+            "color": 0xF39C12,
+            "footer": {"text": now_ist().strftime("%Y-%m-%d %H:%M:%S IST")},
+        }
+        self.send_async({"embeds": [embed]})
+
+    def notify_eod_summary(
+        self,
+        session_date: str,
+        summaries: Dict[str, Dict[str, Any]],
+        state: Dict[str, Any],
+    ) -> None:
+        if not self.enabled or not CONFIG["DISCORD_NOTIFY_ON_EOD"]:
+            return
+        orb = summaries["ORB"]
+        rev = summaries["VWAP_REVERSION"]
+        orb_st = state["strategies"]["ORB"]
+        rev_st = state["strategies"]["VWAP_REVERSION"]
+
+        combined_today = orb["net_pnl"] + rev["net_pnl"]
+        color = 0x2ECC71 if combined_today >= 0 else 0xE74C3C
+
+        def fmt_strat(s: Dict[str, Any], st: Dict[str, Any]) -> str:
+            cum_roi = ((st["current_balance"] / st["starting_capital"]) - 1.0) * 100.0
+            return (
+                f"Today: **₹{s['net_pnl']:+,.2f}** ({s['roi_pct']:+.2f}%)\n"
+                f"Trades: {s['total']} ({s['wins']}W / {s['losses']}L | WR {s['win_rate']:.1f}%)\n"
+                f"Raw Gross: ₹{s['raw_gross']:+,.2f} | Friction: ₹{s['friction']:,.2f}\n"
+                f"PF: {s['pf_str']} | Max DD: {s['dd_pct']:.2f}%\n"
+                f"**Balance (Day {st['sessions_completed']}): ₹{st['current_balance']:,.2f} ({cum_roi:+.2f}%)**"
+            )
+
+        leader = "TIE"
+        if orb_st["current_balance"] > rev_st["current_balance"]:
+            diff = orb_st["current_balance"] - rev_st["current_balance"]
+            leader = f"ORB ahead by ₹{diff:,.2f}"
+        elif rev_st["current_balance"] > orb_st["current_balance"]:
+            diff = rev_st["current_balance"] - orb_st["current_balance"]
+            leader = f"VWAP_REVERSION ahead by ₹{diff:,.2f}"
+
+        embed = {
+            "title": f"📊 EOD Paper Trading Scoreboard — {session_date}",
+            "description": f"**20-Day A/B Standings:** {leader}",
+            "color": color,
+            "fields": [
+                {"name": "🚀 ORB (Momentum)", "value": fmt_strat(orb, orb_st), "inline": False},
+                {"name": "🧲 VWAP_REVERSION (Mean Reversion)", "value": fmt_strat(rev, rev_st), "inline": False},
+            ],
+            "footer": {"text": "Angel One SmartAPI Paper Bot • 15:10 IST Square-Off"},
+        }
+        self.send_sync({"embeds": [embed]})
+
+
+# =============================================================================
+# PERSISTENT 20-DAY STATE MANAGER (paper_state.json)
+# =============================================================================
+def default_state() -> Dict[str, Any]:
+    init_cap = float(CONFIG["INITIAL_CAPITAL"])
+    return {
+        "last_session_date": "",
+        "strategies": {
+            strat: {
+                "starting_capital": init_cap,
+                "current_balance": init_cap,
+                "sessions_completed": 0,
+                "cumulative_trades": 0,
+                "cumulative_wins": 0,
+                "cumulative_losses": 0,
+                "cumulative_net_pnl": 0.0,
+                "cumulative_charges": 0.0,
+                "cumulative_slippage": 0.0,
+            }
+            for strat in STRATEGIES
+        },
+    }
+
+
+def load_paper_state(path: str) -> Dict[str, Any]:
+    base = default_state()
+    if not os.path.exists(path):
+        return base
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            return base
+        base["last_session_date"] = str(loaded.get("last_session_date", ""))
+        loaded_strats = loaded.get("strategies", {})
+        for strat in STRATEGIES:
+            if strat in loaded_strats and isinstance(loaded_strats[strat], dict):
+                base["strategies"][strat].update(loaded_strats[strat])
+        return base
+    except Exception as exc:
+        log(f"WARNING: Could not read {path} ({exc}); starting with fresh state.")
+        return base
+
+
+def save_paper_state(path: str, state: Dict[str, Any]) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+# =============================================================================
 # REALISTIC NSE INTRADAY COST & SLIPPAGE ENGINE
 # =============================================================================
 def apply_slippage(raw_price: float, action: str) -> float:
-    """Apply market-order slippage. BUY fills worse (higher), SELL fills worse (lower)."""
     slip = CONFIG["SLIPPAGE_PCT"]
     if action == "BUY":
         return round(raw_price * (1.0 + slip), 2)
@@ -178,7 +418,6 @@ def calculate_intraday_charges(
     exit_fill: float,
     qty: int,
 ) -> Dict[str, float]:
-    """Model Angel One NSE equity intraday statutory charges and brokerage."""
     if side == "LONG":
         buy_val = entry_fill * qty
         sell_val = exit_fill * qty
@@ -187,7 +426,7 @@ def calculate_intraday_charges(
         buy_val = exit_fill * qty
 
     turnover = buy_val + sell_val
-    brokerage = CONFIG["BROKERAGE_PER_ORDER"] * 2.0  # Entry + Exit orders
+    brokerage = CONFIG["BROKERAGE_PER_ORDER"] * 2.0
     stt = sell_val * CONFIG["STT_SELL_PCT"]
     nse_txn = turnover * CONFIG["NSE_TXN_CHARGE_PCT"]
     sebi_fee = turnover * CONFIG["SEBI_FEE_PCT"]
@@ -205,8 +444,49 @@ def calculate_intraday_charges(
 
 
 # =============================================================================
-# DATA STRUCTURES
+# TECHNICAL INDICATORS & DATA STRUCTURES
 # =============================================================================
+class WilderRSI:
+    """Streaming 1-minute Wilder RSI(14) tracker updated on each closed candle."""
+
+    def __init__(self, period: int = 14) -> None:
+        self.period = period
+        self.prev_close: Optional[float] = None
+        self.gains: List[float] = []
+        self.losses: List[float] = []
+        self.avg_gain: Optional[float] = None
+        self.avg_loss: Optional[float] = None
+        self.value: Optional[float] = None
+
+    def update(self, close: float) -> Optional[float]:
+        if self.prev_close is None:
+            self.prev_close = close
+            return None
+
+        delta = close - self.prev_close
+        self.prev_close = close
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+
+        if self.avg_gain is None or self.avg_loss is None:
+            self.gains.append(gain)
+            self.losses.append(loss)
+            if len(self.gains) < self.period:
+                return None
+            self.avg_gain = sum(self.gains) / self.period
+            self.avg_loss = sum(self.losses) / self.period
+        else:
+            self.avg_gain = ((self.avg_gain * (self.period - 1)) + gain) / self.period
+            self.avg_loss = ((self.avg_loss * (self.period - 1)) + loss) / self.period
+
+        if self.avg_loss == 0.0:
+            self.value = 100.0 if self.avg_gain > 0.0 else 50.0
+        else:
+            rs = self.avg_gain / self.avg_loss
+            self.value = 100.0 - (100.0 / (1.0 + rs))
+        return self.value
+
+
 @dataclass
 class ORBState:
     symbol: str
@@ -226,7 +506,7 @@ class ORBState:
 
 @dataclass
 class SyntheticCandle:
-    bucket: Tuple[int, int]  # (hour, bucket_start_minute)
+    bucket: Tuple[int, int]
     open: float
     high: float
     low: float
@@ -238,8 +518,10 @@ class SyntheticCandle:
 
 @dataclass
 class Position:
+    strategy: str
     token: str
     symbol: str
+    sector: str
     side: str               # "LONG" or "SHORT"
     qty: int
     raw_entry: float
@@ -249,6 +531,7 @@ class Position:
     initial_risk: float     # 1R per share
     best_price: float       # Running favorable extreme since entry
     entry_time: str
+    entry_vwap: float = 0.0
     stage: str = "INITIAL"  # "INITIAL" -> "BREAKEVEN" -> "TRAILING"
 
 
@@ -281,11 +564,6 @@ def resolve_watchlist_tokens(
     symbols: List[str],
     aliases: Dict[str, List[str]],
 ) -> Dict[str, str]:
-    """
-    Resolve NSE cash (-EQ) symbol tokens from Angel One OpenAPIScripMaster.json,
-    falling back to smartApi.searchScrip() for any unresolved symbol.
-    Returns {token_str: display_symbol}.
-    """
     master_lookup: Dict[str, str] = {}
     try:
         req = urllib.request.Request(
@@ -344,22 +622,357 @@ def resolve_watchlist_tokens(
 
 
 # =============================================================================
-# THREAD-SAFE PAPER TRADING ENGINE
+# ISOLATED PER-STRATEGY PORTFOLIO BOOK
 # =============================================================================
-class PaperTradingEngine:
+class StrategyBook:
+    """
+    Isolated virtual portfolio for one strategy (ORB or VWAP_REVERSION).
+    Handles compounding sizing, sector caps, circuit breakers, and trade logging.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        starting_day_balance: float,
+        max_trades_per_symbol: int,
+        watchlist: Dict[str, str],
+        engine: "DualStrategyEngine",
+    ) -> None:
+        self.name = name
+        self.starting_day_balance = max(10_000.0, float(starting_day_balance))
+        self.max_trades_per_symbol = max_trades_per_symbol
+        self.engine = engine
+
+        self.positions: Dict[str, Position] = {}
+        self.trades_per_symbol: Dict[str, int] = {sym: 0 for sym in watchlist.values()}
+        self.last_exit_ts: Dict[str, float] = {}
+        self.trade_log: List[Dict[str, Any]] = []
+
+        self.realized_pnl = 0.0
+        self.peak_intraday_pnl = 0.0
+        self.max_intraday_drawdown = 0.0
+        self.consecutive_stop_outs = 0
+        self.circuit_breaker_triggered = False
+        self.circuit_breaker_reason = ""
+
+    @property
+    def current_equity(self) -> float:
+        return self.starting_day_balance + self.realized_pnl
+
+    def compute_unrealized_pnl(self) -> float:
+        unrealized = 0.0
+        for tok, pos in self.positions.items():
+            ltp = self.engine.latest_ticks.get(tok, {}).get("ltp", pos.entry_fill)
+            if pos.side == "LONG":
+                unrealized += (ltp - pos.entry_fill) * pos.qty
+            else:
+                unrealized += (pos.entry_fill - ltp) * pos.qty
+        return unrealized
+
+    def open_sector_count(self, sector: str) -> int:
+        return sum(1 for p in self.positions.values() if p.sector == sector)
+
+    def compute_position_qty(self, entry_fill: float, sl: float) -> int:
+        sl_dist = abs(entry_fill - sl)
+        if sl_dist <= 0 or entry_fill <= 0:
+            return 0
+
+        # Compound dynamically off current realized equity (floored safely at ₹10k)
+        active_capital = max(10_000.0, self.current_equity)
+        risk_rupees = active_capital * CONFIG["RISK_PER_TRADE_PCT"]
+        qty_by_risk = math.floor(risk_rupees / sl_dist)
+
+        leverage = CONFIG["MIS_LEVERAGE_MULTIPLIER"] if CONFIG["USE_MIS_LEVERAGE"] else 1.0
+        total_buying_power = active_capital * leverage
+        used_notional = sum(p.entry_fill * p.qty for p in self.positions.values())
+        free_buying_power = max(0.0, total_buying_power - used_notional)
+
+        per_stock_cap = active_capital * CONFIG["MAX_NOTIONAL_PCT_PER_STOCK"] * leverage
+        usable_notional = min(per_stock_cap, free_buying_power)
+        qty_by_notional = math.floor(usable_notional / entry_fill)
+
+        return max(0, min(qty_by_risk, qty_by_notional))
+
+    def check_common_entry_guards(
+        self,
+        tok: str,
+        sym: str,
+        sector: str,
+        side: str,
+        raw_price: float,
+        vwap: float,
+        orb: ORBState,
+        cutoff_time: dtime,
+    ) -> bool:
+        t_now = now_ist().time()
+        if t_now >= cutoff_time:
+            self.engine.log_skipped_signal(
+                self.name, sym, side, raw_price, vwap, orb,
+                "AFTER_ENTRY_CUTOFF", f"time={t_now.strftime('%H:%M')}", True,
+            )
+            return False
+
+        if self.circuit_breaker_triggered:
+            self.engine.log_skipped_signal(
+                self.name, sym, side, raw_price, vwap, orb,
+                "CIRCUIT_BREAKER_ACTIVE", self.circuit_breaker_reason, True,
+            )
+            return False
+
+        if tok in self.positions:
+            return False
+
+        if self.trades_per_symbol.get(sym, 0) >= self.max_trades_per_symbol:
+            return False
+
+        if self.name == "VWAP_REVERSION":
+            last_ex = self.last_exit_ts.get(sym)
+            if last_ex is not None and (time.monotonic() - last_ex) < CONFIG["REV_SYMBOL_COOLDOWN_SEC"]:
+                return False
+
+        if len(self.positions) >= CONFIG["MAX_OPEN_POSITIONS"]:
+            self.engine.log_skipped_signal(
+                self.name, sym, side, raw_price, vwap, orb,
+                "MAX_OPEN_POSITIONS", f"open={len(self.positions)}",
+            )
+            return False
+
+        if self.open_sector_count(sector) >= CONFIG["MAX_POSITIONS_PER_SECTOR"]:
+            self.engine.log_skipped_signal(
+                self.name, sym, side, raw_price, vwap, orb,
+                "MAX_SECTOR_EXPOSURE", f"sector={sector} already active",
+            )
+            return False
+
+        return True
+
+    def open_position(
+        self,
+        tok: str,
+        sym: str,
+        sector: str,
+        side: str,
+        raw_price: float,
+        sl: float,
+        vwap: float,
+        trigger_source: str,
+        orb: ORBState,
+    ) -> None:
+        entry_action = "BUY" if side == "LONG" else "SELL"
+        entry_fill = apply_slippage(raw_price, entry_action)
+        qty = self.compute_position_qty(entry_fill, sl)
+        if qty <= 0:
+            self.engine.log_skipped_signal(
+                self.name, sym, side, raw_price, vwap, orb,
+                "INSUFFICIENT_BUYING_POWER_OR_QTY", f"entry={entry_fill}, sl={sl}",
+            )
+            return
+
+        initial_risk = abs(entry_fill - sl)
+        if initial_risk <= 0:
+            return
+
+        pos = Position(
+            strategy=self.name,
+            token=tok,
+            symbol=sym,
+            sector=sector,
+            side=side,
+            qty=qty,
+            raw_entry=raw_price,
+            entry_fill=entry_fill,
+            initial_sl=sl,
+            sl=sl,
+            initial_risk=initial_risk,
+            best_price=entry_fill,
+            entry_time=now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+            entry_vwap=vwap,
+        )
+        self.positions[tok] = pos
+        self.trades_per_symbol[sym] = self.trades_per_symbol.get(sym, 0) + 1
+
+        notional = entry_fill * qty
+        risk_rs = initial_risk * qty
+        log(
+            f"[{self.name} | ENTRY {side} | {trigger_source}] {sym} ({sector}) | Qty: {qty} | "
+            f"Raw: ₹{raw_price:.2f} -> Fill: ₹{entry_fill:.2f} | "
+            f"SL: ₹{sl:.2f} (1R=₹{risk_rs:.0f}) | Notional: ₹{notional:,.0f} | VWAP: ₹{vwap:.2f}"
+        )
+
+    def close_position(self, tok: str, raw_exit: float, reason: str) -> None:
+        pos = self.positions.pop(tok, None)
+        if not pos:
+            return
+
+        exit_action = "SELL" if pos.side == "LONG" else "BUY"
+        exit_fill = apply_slippage(raw_exit, exit_action)
+
+        if pos.side == "LONG":
+            raw_gross_pnl = (raw_exit - pos.raw_entry) * pos.qty
+            fill_gross_pnl = (exit_fill - pos.entry_fill) * pos.qty
+            r_realized = (exit_fill - pos.entry_fill) / pos.initial_risk
+        else:
+            raw_gross_pnl = (pos.raw_entry - raw_exit) * pos.qty
+            fill_gross_pnl = (pos.entry_fill - exit_fill) * pos.qty
+            r_realized = (pos.entry_fill - exit_fill) / pos.initial_risk
+
+        slippage_cost = raw_gross_pnl - fill_gross_pnl
+        charges = calculate_intraday_charges(pos.side, pos.entry_fill, exit_fill, pos.qty)
+        net_pnl = round(fill_gross_pnl - charges["total_charges"], 2)
+
+        self.realized_pnl += net_pnl
+        self.last_exit_ts[pos.symbol] = time.monotonic()
+
+        if net_pnl < 0 and reason == "STOP_LOSS":
+            self.consecutive_stop_outs += 1
+        elif net_pnl > 0:
+            self.consecutive_stop_outs = 0
+
+        record = {
+            "session_date": now_ist().strftime("%Y-%m-%d"),
+            "strategy": self.name,
+            "entry_time": pos.entry_time,
+            "exit_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+            "symbol": pos.symbol,
+            "sector": pos.sector,
+            "side": pos.side,
+            "qty": pos.qty,
+            "raw_entry": round(pos.raw_entry, 2),
+            "entry_fill": round(pos.entry_fill, 2),
+            "raw_exit": round(raw_exit, 2),
+            "exit_fill": round(exit_fill, 2),
+            "initial_sl": round(pos.initial_sl, 2),
+            "final_sl": round(pos.sl, 2),
+            "r_multiple": round(r_realized, 2),
+            "raw_gross_pnl": round(raw_gross_pnl, 2),
+            "slippage_cost": round(slippage_cost, 2),
+            "brokerage": charges["brokerage"],
+            "stt": charges["stt"],
+            "exchange_sebi_gst": charges["exchange_sebi_gst"],
+            "stamp_duty": charges["stamp_duty"],
+            "total_charges": charges["total_charges"],
+            "net_pnl": net_pnl,
+            "reason": reason,
+        }
+        self.trade_log.append(record)
+        self.engine.record_closed_trade(record, self.current_equity)
+
+        log(
+            f"[{self.name} | EXIT {pos.side} - {reason}] {pos.symbol} | "
+            f"Raw: ₹{raw_exit:.2f} -> Fill: ₹{exit_fill:.2f} | "
+            f"R: {r_realized:+.2f}R | Charges: ₹{charges['total_charges']:.2f} | "
+            f"Slip: ₹{slippage_cost:.2f} | Net P&L: ₹{net_pnl:+.2f} | Bal: ₹{self.current_equity:,.2f}"
+        )
+        self.update_drawdown_and_circuit_breaker()
+
+    def square_off_all(self, reason: str) -> None:
+        for open_tok in list(self.positions.keys()):
+            pos = self.positions[open_tok]
+            sq_px = self.engine.latest_ticks.get(open_tok, {}).get("ltp", pos.raw_entry)
+            self.close_position(open_tok, sq_px, reason)
+
+    def update_drawdown_and_circuit_breaker(self) -> None:
+        total_pnl = self.realized_pnl + self.compute_unrealized_pnl()
+        if total_pnl > self.peak_intraday_pnl:
+            self.peak_intraday_pnl = total_pnl
+        dd = self.peak_intraday_pnl - total_pnl
+        if dd > self.max_intraday_drawdown:
+            self.max_intraday_drawdown = dd
+
+        if self.circuit_breaker_triggered:
+            return
+
+        max_loss_rupees = self.starting_day_balance * CONFIG["DAILY_MAX_DRAWDOWN_PCT"]
+        if total_pnl <= -max_loss_rupees:
+            self.circuit_breaker_triggered = True
+            self.circuit_breaker_reason = (
+                f"Daily drawdown limit hit (P&L ₹{total_pnl:.2f} <= -₹{max_loss_rupees:.2f})"
+            )
+            log(f"[{self.name}] CIRCUIT BREAKER TRIGGERED: {self.circuit_breaker_reason}")
+            hard_sq = bool(CONFIG["CIRCUIT_BREAKER_HARD_SQUARE_OFF"])
+            self.engine.notifier.notify_circuit_breaker(self.name, self.circuit_breaker_reason, hard_sq)
+            if hard_sq and self.positions:
+                self.square_off_all("CIRCUIT_BREAKER_SQUARE_OFF")
+        elif self.consecutive_stop_outs >= CONFIG["MAX_CONSECUTIVE_LOSSES"]:
+            self.circuit_breaker_triggered = True
+            self.circuit_breaker_reason = (
+                f"{self.consecutive_stop_outs} consecutive stop-outs reached"
+            )
+            log(f"[{self.name}] CIRCUIT BREAKER TRIGGERED: {self.circuit_breaker_reason}")
+            self.engine.notifier.notify_circuit_breaker(self.name, self.circuit_breaker_reason, False)
+
+    def compute_daily_metrics(self) -> Dict[str, Any]:
+        total = len(self.trade_log)
+        wins = [t for t in self.trade_log if t["net_pnl"] > 0]
+        losses = [t for t in self.trade_log if t["net_pnl"] < 0]
+        win_rate = (len(wins) / total * 100.0) if total else 0.0
+
+        raw_gross = sum(t["raw_gross_pnl"] for t in self.trade_log)
+        total_slip = sum(t["slippage_cost"] for t in self.trade_log)
+        total_charges = sum(t["total_charges"] for t in self.trade_log)
+        net_pnl = sum(t["net_pnl"] for t in self.trade_log)
+
+        gross_win = sum(t["net_pnl"] for t in wins)
+        gross_loss = abs(sum(t["net_pnl"] for t in losses))
+        if gross_loss > 0:
+            pf_str = f"{gross_win / gross_loss:.2f}"
+        elif gross_win > 0:
+            pf_str = "INF"
+        else:
+            pf_str = "0.00"
+
+        dd_pct = (self.max_intraday_drawdown / self.starting_day_balance) * 100.0
+        roi_pct = (net_pnl / self.starting_day_balance) * 100.0
+
+        return {
+            "total": total,
+            "wins": len(wins),
+            "losses": len(losses),
+            "win_rate": win_rate,
+            "raw_gross": raw_gross,
+            "slippage": total_slip,
+            "charges": total_charges,
+            "friction": total_slip + total_charges,
+            "net_pnl": net_pnl,
+            "pf_str": pf_str,
+            "max_dd": self.max_intraday_drawdown,
+            "dd_pct": dd_pct,
+            "roi_pct": roi_pct,
+            "cb": self.circuit_breaker_triggered,
+            "cb_reason": self.circuit_breaker_reason,
+        }
+
+
+# =============================================================================
+# DUAL-STRATEGY THREAD-SAFE MARKET DATA & PAPER ENGINE
+# =============================================================================
+class DualStrategyEngine:
     def __init__(
         self,
         session_mgr: AngelSessionManager,
         watchlist: Dict[str, str],
+        notifier: DiscordNotifier,
     ) -> None:
         self.session_mgr = session_mgr
         self.watchlist = watchlist  # {token: symbol}
+        self.notifier = notifier
         self.nifty_token = CONFIG["NIFTY_TOKEN"]
         self.lock = threading.RLock()
         self.shutdown_event = threading.Event()
         self._shutdown_done = False
 
-        # Market & ORB State (persists across WebSocket reconnects)
+        # Load persistent 20-day state
+        self.paper_state = load_paper_state(CONFIG["STATE_FILE"])
+        orb_start = self.paper_state["strategies"]["ORB"]["current_balance"]
+        rev_start = self.paper_state["strategies"]["VWAP_REVERSION"]["current_balance"]
+        log(
+            f"Loaded paper_state.json | ORB Balance: ₹{orb_start:,.2f} "
+            f"(Day {self.paper_state['strategies']['ORB']['sessions_completed'] + 1}) | "
+            f"VWAP_REVERSION Balance: ₹{rev_start:,.2f} "
+            f"(Day {self.paper_state['strategies']['VWAP_REVERSION']['sessions_completed'] + 1})"
+        )
+
+        # Shared Market, ORB, Candle & RSI State
         self.orb_data: Dict[str, ORBState] = {
             tok: ORBState(symbol=sym) for tok, sym in watchlist.items()
         }
@@ -370,32 +983,44 @@ class PaperTradingEngine:
         self.nifty_twap_sum = 0.0
         self.nifty_twap_count = 0
 
-        # Synthetic candle state per token
         self.active_candles: Dict[str, SyntheticCandle] = {}
+        self.rsi_trackers: Dict[str, WilderRSI] = {
+            tok: WilderRSI(period=int(CONFIG["REV_RSI_PERIOD"])) for tok in watchlist
+        }
 
-        # Portfolio, Risk & Logging State
-        self.positions: Dict[str, Position] = {}
-        self.trades_per_symbol: Dict[str, int] = {sym: 0 for sym in watchlist.values()}
-        self.trade_log: List[Dict[str, Any]] = []
+        # Two Isolated Strategy Books
+        self.books: Dict[str, StrategyBook] = {
+            "ORB": StrategyBook(
+                name="ORB",
+                starting_day_balance=orb_start,
+                max_trades_per_symbol=int(CONFIG["ORB_MAX_TRADES_PER_SYMBOL"]),
+                watchlist=watchlist,
+                engine=self,
+            ),
+            "VWAP_REVERSION": StrategyBook(
+                name="VWAP_REVERSION",
+                starting_day_balance=rev_start,
+                max_trades_per_symbol=int(CONFIG["REV_MAX_TRADES_PER_SYMBOL"]),
+                watchlist=watchlist,
+                engine=self,
+            ),
+        }
+
         self.skipped_count = 0
-        self._skip_dedup: Dict[Tuple[str, str, str], float] = {}
+        self._skip_dedup: Dict[Tuple[str, str, str, str], float] = {}
 
-        self.realized_pnl = 0.0
-        self.peak_intraday_pnl = 0.0
-        self.max_intraday_drawdown = 0.0
-        self.consecutive_stop_outs = 0
-        self.circuit_breaker_triggered = False
-        self.circuit_breaker_reason = ""
-
-        # Initialize crash-safe CSV files with headers immediately
-        self._init_csv(CONFIG["TRADE_REPORT_CSV"], TRADE_CSV_FIELDS)
-        self._init_csv(CONFIG["SKIPPED_SIGNALS_CSV"], SKIPPED_CSV_FIELDS)
+        # Daily CSVs overwritten per run; master_ledger.csv appends across all 20 days
+        self._init_csv(CONFIG["TRADE_REPORT_CSV"], TRADE_CSV_FIELDS, overwrite=True)
+        self._init_csv(CONFIG["SKIPPED_SIGNALS_CSV"], SKIPPED_CSV_FIELDS, overwrite=True)
+        self._init_csv(CONFIG["MASTER_LEDGER_CSV"], TRADE_CSV_FIELDS, overwrite=False)
 
     # -------------------------------------------------------------------------
-    # Crash-Safe CSV I/O
+    # Crash-Safe CSV & Trade Recording
     # -------------------------------------------------------------------------
     @staticmethod
-    def _init_csv(path: str, fieldnames: List[str]) -> None:
+    def _init_csv(path: str, fieldnames: List[str], overwrite: bool) -> None:
+        if not overwrite and os.path.exists(path) and os.path.getsize(path) > 0:
+            return
         with open(path, "w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=fieldnames)
             writer.writeheader()
@@ -410,8 +1035,14 @@ class PaperTradingEngine:
             fh.flush()
             os.fsync(fh.fileno())
 
-    def _log_skipped_signal(
+    def record_closed_trade(self, record: Dict[str, Any], running_balance: float) -> None:
+        self._append_csv_row(CONFIG["TRADE_REPORT_CSV"], TRADE_CSV_FIELDS, record)
+        self._append_csv_row(CONFIG["MASTER_LEDGER_CSV"], TRADE_CSV_FIELDS, record)
+        self.notifier.notify_trade_exit(record, running_balance)
+
+    def log_skipped_signal(
         self,
+        strategy: str,
         symbol: str,
         side: str,
         ltp: float,
@@ -422,7 +1053,7 @@ class PaperTradingEngine:
         once_per_session: bool = False,
     ) -> None:
         now_ts = time.monotonic()
-        dedup_key = (symbol, side, filter_reason)
+        dedup_key = (strategy, symbol, side, filter_reason)
         last_ts = self._skip_dedup.get(dedup_key)
         if last_ts is not None:
             if once_per_session or (now_ts - last_ts) < CONFIG["SKIP_LOG_COOLDOWN_SEC"]:
@@ -432,6 +1063,7 @@ class PaperTradingEngine:
         nifty_tick = self.latest_ticks.get(self.nifty_token, {})
         row = {
             "timestamp": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+            "strategy": strategy,
             "symbol": symbol,
             "side": side,
             "ltp": round(ltp, 2),
@@ -446,6 +1078,10 @@ class PaperTradingEngine:
         self._append_csv_row(CONFIG["SKIPPED_SIGNALS_CSV"], SKIPPED_CSV_FIELDS, row)
         self.skipped_count += 1
 
+    @staticmethod
+    def get_sector(symbol: str) -> str:
+        return CONFIG["SECTOR_MAP"].get(symbol.upper(), "OTHER")
+
     # -------------------------------------------------------------------------
     # Historical Baseline Volume & Strict < 09:30 ORB Backfill
     # -------------------------------------------------------------------------
@@ -456,7 +1092,6 @@ class PaperTradingEngine:
         return dt.astimezone(IST)
 
     def fetch_historical_rvol_baselines(self) -> None:
-        """Fetch prior N trading days' 09:15-09:30 cumulative volume for each watchlist stock."""
         if not CONFIG["ENABLE_IN_PLAY_RANKING"]:
             return
 
@@ -465,7 +1100,7 @@ class PaperTradingEngine:
         to_date = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
         lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
 
-        log(f"Fetching {lookback}-day 09:15-09:30 volume baselines for RVOL ranking...")
+        log(f"Fetching {lookback}-day 09:15-09:30 volume baselines for {len(self.watchlist)} stocks...")
         for tok, sym in self.watchlist.items():
             try:
                 params = {
@@ -494,10 +1129,6 @@ class PaperTradingEngine:
                 log(f"RVOL baseline fetch warning for {sym}: {exc}")
 
     def _backfill_single_orb(self, tok: str, orb: ORBState) -> None:
-        """
-        Backfill today's 15-min ORB using FIVE_MINUTE candles strictly filtered to
-        09:15 <= timestamp < 09:30 IST (09:15, 09:20, 09:25 bars ONLY).
-        """
         today_dt = now_ist().date()
         today_str = today_dt.strftime("%Y-%m-%d")
 
@@ -513,7 +1144,6 @@ class PaperTradingEngine:
                 res = self.session_mgr.smart_api.getCandleData(params)
                 candles = (res or {}).get("data") or []
 
-                # Strict filter: NEVER allow 09:30+ candle into ORB
                 valid_candles = []
                 for c in candles:
                     cdt = self._parse_candle_time_ist(c[0])
@@ -534,27 +1164,20 @@ class PaperTradingEngine:
             except Exception as exc:
                 if attempt == 1:
                     log(f"ORB backfill failed for {orb.symbol}: {exc}")
-            time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+            time.sleep(CONFIG["HIST_API_SLEEP_SEC"] * (attempt + 1))
 
-        # Fallback to tick-accumulated ORB if historical API returned empty
         with self.lock:
             if orb.high > 0 and orb.low < float("inf"):
                 orb.locked = True
                 log(f"Using tick-accumulated ORB fallback for {orb.symbol}.")
 
     def finalize_orb_and_rank_watchlist(self) -> None:
-        """
-        Called once after 09:30:05 IST (or immediately on late startup).
-        Backfills exchange-verified ORB bars, applies range filters, and ranks
-        top 'stocks in play' by ORB % move and RVOL.
-        """
         with self.lock:
             if self.orb_finalized:
                 return
 
         log("Finalizing 15-min ORB (strictly 09:15, 09:20, 09:25 candles)...")
 
-        # Backfill Nifty 50 ORB first
         if CONFIG["USE_NIFTY_REGIME_FILTER"]:
             self._backfill_single_orb(self.nifty_token, self.nifty_orb)
             if self.nifty_orb.locked:
@@ -566,12 +1189,10 @@ class PaperTradingEngine:
             else:
                 log("WARNING: NIFTY50 ORB could not be locked; regime filter will fail-open.")
 
-        # Backfill all watchlist symbols
         for tok, orb in self.orb_data.items():
             self._backfill_single_orb(tok, orb)
             time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
 
-        # Apply ORB range filter and compute in-play scores
         with self.lock:
             candidates: List[Tuple[str, ORBState]] = []
             for tok, orb in self.orb_data.items():
@@ -586,17 +1207,15 @@ class PaperTradingEngine:
                 else:
                     orb.rvol = 1.0
 
+                live_vwap = self.latest_ticks.get(tok, {}).get("vwap", 0.0)
+
                 if orb.range_pct < CONFIG["ORB_MIN_RANGE_PCT"]:
                     orb.eligible = False
                     orb.ineligible_reason = "ORB_RANGE_TOO_NARROW"
-                    self._log_skipped_signal(
-                        symbol=orb.symbol,
-                        side="NONE",
-                        ltp=orb.close_price,
-                        vwap=0.0,
-                        orb=orb,
-                        filter_reason="ORB_RANGE_TOO_NARROW",
-                        details=f"range={orb.range_pct*100:.2f}% < {CONFIG['ORB_MIN_RANGE_PCT']*100:.2f}%",
+                    self.log_skipped_signal(
+                        "ORB", orb.symbol, "NONE", orb.close_price, live_vwap, orb,
+                        "ORB_RANGE_TOO_NARROW",
+                        f"range={orb.range_pct*100:.2f}% < {CONFIG['ORB_MIN_RANGE_PCT']*100:.2f}%",
                         once_per_session=True,
                     )
                     continue
@@ -604,19 +1223,14 @@ class PaperTradingEngine:
                 if orb.range_pct > CONFIG["ORB_MAX_RANGE_PCT"]:
                     orb.eligible = False
                     orb.ineligible_reason = "ORB_RANGE_TOO_WIDE"
-                    self._log_skipped_signal(
-                        symbol=orb.symbol,
-                        side="NONE",
-                        ltp=orb.close_price,
-                        vwap=0.0,
-                        orb=orb,
-                        filter_reason="ORB_RANGE_TOO_WIDE",
-                        details=f"range={orb.range_pct*100:.2f}% > {CONFIG['ORB_MAX_RANGE_PCT']*100:.2f}%",
+                    self.log_skipped_signal(
+                        "ORB", orb.symbol, "NONE", orb.close_price, live_vwap, orb,
+                        "ORB_RANGE_TOO_WIDE",
+                        f"range={orb.range_pct*100:.2f}% > {CONFIG['ORB_MAX_RANGE_PCT']*100:.2f}%",
                         once_per_session=True,
                     )
                     continue
 
-                # Composite score combines opening-range expansion and relative volume
                 orb.in_play_score = (orb.range_pct * 100.0) * max(orb.rvol, 0.5)
                 candidates.append((tok, orb))
 
@@ -628,14 +1242,11 @@ class PaperTradingEngine:
                     if idx >= top_n:
                         orb.eligible = False
                         orb.ineligible_reason = "NOT_IN_PLAY_TOP_N"
-                        self._log_skipped_signal(
-                            symbol=orb.symbol,
-                            side="NONE",
-                            ltp=orb.close_price,
-                            vwap=0.0,
-                            orb=orb,
-                            filter_reason="NOT_IN_PLAY_TOP_N",
-                            details=f"rank={idx+1}/{len(candidates)}, score={orb.in_play_score:.2f}, rvol={orb.rvol:.2f}x",
+                        live_vwap = self.latest_ticks.get(tok, {}).get("vwap", 0.0)
+                        self.log_skipped_signal(
+                            "ORB", orb.symbol, "NONE", orb.close_price, live_vwap, orb,
+                            "NOT_IN_PLAY_TOP_N",
+                            f"rank={idx+1}/{len(candidates)}, score={orb.in_play_score:.2f}, rvol={orb.rvol:.2f}x",
                             once_per_session=True,
                         )
 
@@ -643,77 +1254,67 @@ class PaperTradingEngine:
 
             active = [o for o in self.orb_data.values() if o.eligible and o.locked]
             active.sort(key=lambda o: o.in_play_score, reverse=True)
-            log(f"Active 'Stocks in Play' ({len(active)} selected):")
+            log(f"ORB 'Stocks in Play' ({len(active)} selected) | VWAP_REVERSION scanning all {len(self.watchlist)} stocks:")
             for o in active:
                 log(
-                    f"  {o.symbol:<12} | H: ₹{o.high:<8.2f} | L: ₹{o.low:<8.2f} | "
-                    f"Range: {o.range_pct*100:.2f}% | RVOL: {o.rvol:.2f}x | Score: {o.in_play_score:.2f}"
+                    f"  {o.symbol:<12} ({self.get_sector(o.symbol):<13}) | H: ₹{o.high:<8.2f} | "
+                    f"L: ₹{o.low:<8.2f} | Range: {o.range_pct*100:.2f}% | RVOL: {o.rvol:.2f}x | Score: {o.in_play_score:.2f}"
                 )
 
     # -------------------------------------------------------------------------
-    # Risk, Regime & Sizing Helpers
+    # Nifty Regime Helpers
     # -------------------------------------------------------------------------
-    def _compute_unrealized_pnl(self) -> float:
-        unrealized = 0.0
-        for tok, pos in self.positions.items():
-            ltp = self.latest_ticks.get(tok, {}).get("ltp", pos.entry_fill)
-            if pos.side == "LONG":
-                unrealized += (ltp - pos.entry_fill) * pos.qty
-            else:
-                unrealized += (pos.entry_fill - ltp) * pos.qty
-        return unrealized
-
-    def _update_drawdown_and_circuit_breaker(self) -> None:
-        total_pnl = self.realized_pnl + self._compute_unrealized_pnl()
-        if total_pnl > self.peak_intraday_pnl:
-            self.peak_intraday_pnl = total_pnl
-        dd = self.peak_intraday_pnl - total_pnl
-        if dd > self.max_intraday_drawdown:
-            self.max_intraday_drawdown = dd
-
-        if not self.circuit_breaker_triggered:
-            max_loss_rupees = CONFIG["CAPITAL"] * CONFIG["DAILY_MAX_DRAWDOWN_PCT"]
-            if total_pnl <= -max_loss_rupees:
-                self.circuit_breaker_triggered = True
-                self.circuit_breaker_reason = (
-                    f"Daily drawdown limit hit (P&L ₹{total_pnl:.2f} <= -₹{max_loss_rupees:.2f})"
-                )
-                log(f"CIRCUIT BREAKER TRIGGERED: {self.circuit_breaker_reason}")
-            elif self.consecutive_stop_outs >= CONFIG["MAX_CONSECUTIVE_LOSSES"]:
-                self.circuit_breaker_triggered = True
-                self.circuit_breaker_reason = (
-                    f"{self.consecutive_stop_outs} consecutive stop-outs reached"
-                )
-                log(f"CIRCUIT BREAKER TRIGGERED: {self.circuit_breaker_reason}")
-
-    def _check_nifty_regime(self, side: str) -> Tuple[bool, str]:
-        if not CONFIG["USE_NIFTY_REGIME_FILTER"] or not self.nifty_orb.locked:
-            return True, "OK"
-
+    def _get_nifty_ltp_and_ref(self) -> Tuple[float, float]:
         ntick = self.latest_ticks.get(self.nifty_token)
         if not ntick or ntick.get("ltp", 0.0) <= 0:
-            return True, "NO_NIFTY_TICK_FAIL_OPEN"
-
+            return 0.0, 0.0
         n_ltp = ntick["ltp"]
         n_vwap = ntick.get("vwap", 0.0)
-        # NSE cash index ticks often send ATP = 0; fallback to running intraday TWAP
         n_ref = n_vwap if n_vwap > 0 else (
             self.nifty_twap_sum / self.nifty_twap_count if self.nifty_twap_count > 0 else n_ltp
         )
-        n_mid = (self.nifty_orb.high + self.nifty_orb.low) / 2.0
+        return n_ltp, n_ref
 
+    def _check_nifty_regime_orb(self, side: str) -> Tuple[bool, str]:
+        if not CONFIG["USE_NIFTY_REGIME_FILTER"] or not self.nifty_orb.locked:
+            return True, "OK"
+
+        n_ltp, n_ref = self._get_nifty_ltp_and_ref()
+        if n_ltp <= 0:
+            return True, "NO_NIFTY_TICK_FAIL_OPEN"
+
+        n_mid = (self.nifty_orb.high + self.nifty_orb.low) / 2.0
         if side == "LONG":
             orb_ok = (n_ltp > self.nifty_orb.high) if CONFIG["NIFTY_STRICT_ORB"] else (n_ltp >= n_mid)
             if n_ltp >= n_ref and orb_ok:
                 return True, "BULLISH_NIFTY"
-            return False, f"nifty={n_ltp:.1f}, ref_vwap={n_ref:.1f}, orb_mid={n_mid:.1f}, orb_high={self.nifty_orb.high:.1f}"
+            return False, f"nifty={n_ltp:.1f}, ref={n_ref:.1f}, orb_mid={n_mid:.1f}"
         else:
             orb_ok = (n_ltp < self.nifty_orb.low) if CONFIG["NIFTY_STRICT_ORB"] else (n_ltp <= n_mid)
             if n_ltp <= n_ref and orb_ok:
                 return True, "BEARISH_NIFTY"
-            return False, f"nifty={n_ltp:.1f}, ref_vwap={n_ref:.1f}, orb_mid={n_mid:.1f}, orb_low={self.nifty_orb.low:.1f}"
+            return False, f"nifty={n_ltp:.1f}, ref={n_ref:.1f}, orb_mid={n_mid:.1f}"
 
-    def _compute_structure_sl(self, side: str, entry_fill: float, orb: ORBState) -> float:
+    def _check_nifty_guard_reversion(self, side: str) -> Tuple[bool, str]:
+        """Block fading against a runaway Nifty trend day (> 0.75% away from Nifty VWAP/TWAP)."""
+        if not CONFIG["USE_NIFTY_REGIME_FILTER"]:
+            return True, "OK"
+        n_ltp, n_ref = self._get_nifty_ltp_and_ref()
+        if n_ltp <= 0 or n_ref <= 0:
+            return True, "NO_NIFTY_TICK_FAIL_OPEN"
+
+        nifty_dev = (n_ltp - n_ref) / n_ref
+        max_trend = CONFIG["REV_NIFTY_MAX_TREND_PCT"]
+        if side == "SHORT" and nifty_dev >= max_trend:
+            return False, f"nifty_runaway_up=+{nifty_dev*100:.2f}% >= +{max_trend*100:.2f}%"
+        if side == "LONG" and nifty_dev <= -max_trend:
+            return False, f"nifty_runaway_down={nifty_dev*100:.2f}% <= -{max_trend*100:.2f}%"
+        return True, "OK"
+
+    # -------------------------------------------------------------------------
+    # STRATEGY A: ORB ENTRY & TICK MANAGEMENT
+    # -------------------------------------------------------------------------
+    def _compute_orb_sl(self, side: str, entry_fill: float, orb: ORBState) -> float:
         orb_mid = (orb.high + orb.low) / 2.0
         tight_thresh = CONFIG["TIGHT_ORB_FULL_SL_THRESHOLD_PCT"]
 
@@ -730,29 +1331,7 @@ class PaperTradingEngine:
             clamped = min(max(dist_pct, CONFIG["SL_MIN_PCT"]), CONFIG["SL_MAX_PCT"])
             return round(entry_fill * (1.0 + clamped), 2)
 
-    def _compute_position_qty(self, entry_fill: float, sl: float) -> int:
-        sl_dist = abs(entry_fill - sl)
-        if sl_dist <= 0 or entry_fill <= 0:
-            return 0
-
-        risk_rupees = CONFIG["CAPITAL"] * CONFIG["RISK_PER_TRADE_PCT"]
-        qty_by_risk = math.floor(risk_rupees / sl_dist)
-
-        leverage = CONFIG["MIS_LEVERAGE_MULTIPLIER"] if CONFIG["USE_MIS_LEVERAGE"] else 1.0
-        total_buying_power = CONFIG["CAPITAL"] * leverage
-        used_notional = sum(p.entry_fill * p.qty for p in self.positions.values())
-        free_buying_power = max(0.0, total_buying_power - used_notional)
-
-        per_stock_cap = CONFIG["CAPITAL"] * CONFIG["MAX_NOTIONAL_PCT_PER_STOCK"] * leverage
-        usable_notional = min(per_stock_cap, free_buying_power)
-        qty_by_notional = math.floor(usable_notional / entry_fill)
-
-        return max(0, min(qty_by_risk, qty_by_notional))
-
-    # -------------------------------------------------------------------------
-    # Entry, Position Management & Exit Execution (Paper Only)
-    # -------------------------------------------------------------------------
-    def _try_enter_position(
+    def _try_enter_orb(
         self,
         tok: str,
         side: str,
@@ -760,103 +1339,60 @@ class PaperTradingEngine:
         vwap: float,
         trigger_source: str,
     ) -> None:
+        book = self.books["ORB"]
         orb = self.orb_data[tok]
         sym = orb.symbol
-        t_now = now_ist().time()
+        sector = self.get_sector(sym)
 
-        if t_now >= CONFIG["ENTRY_CUTOFF_TIME"]:
-            self._log_skipped_signal(
-                sym, side, raw_price, vwap, orb, "AFTER_ENTRY_CUTOFF", f"time={t_now.strftime('%H:%M')}", True
-            )
+        if CONFIG["REQUIRE_VWAP_ALIGNMENT"] and vwap <= 0:
             return
 
-        if self.circuit_breaker_triggered:
-            self._log_skipped_signal(
-                sym, side, raw_price, vwap, orb, "CIRCUIT_BREAKER_ACTIVE", self.circuit_breaker_reason, True
-            )
+        if not book.check_common_entry_guards(
+            tok, sym, sector, side, raw_price, vwap, orb, CONFIG["ORB_ENTRY_CUTOFF_TIME"]
+        ):
             return
 
-        if tok in self.positions or self.trades_per_symbol.get(sym, 0) >= CONFIG["MAX_TRADES_PER_SYMBOL"]:
-            return
-
-        if len(self.positions) >= CONFIG["MAX_OPEN_POSITIONS"]:
-            self._log_skipped_signal(
-                sym, side, raw_price, vwap, orb, "MAX_OPEN_POSITIONS", f"open={len(self.positions)}"
-            )
-            return
-
-        # VWAP confirmation
         if CONFIG["REQUIRE_VWAP_ALIGNMENT"] and vwap > 0:
             if side == "LONG" and raw_price <= vwap:
-                self._log_skipped_signal(
-                    sym, side, raw_price, vwap, orb, "VWAP_FILTER_FAILED", f"ltp={raw_price:.2f} <= vwap={vwap:.2f}"
+                self.log_skipped_signal(
+                    "ORB", sym, side, raw_price, vwap, orb,
+                    "VWAP_FILTER_FAILED", f"ltp={raw_price:.2f} <= vwap={vwap:.2f}",
                 )
                 return
             if side == "SHORT" and raw_price >= vwap:
-                self._log_skipped_signal(
-                    sym, side, raw_price, vwap, orb, "VWAP_FILTER_FAILED", f"ltp={raw_price:.2f} >= vwap={vwap:.2f}"
+                self.log_skipped_signal(
+                    "ORB", sym, side, raw_price, vwap, orb,
+                    "VWAP_FILTER_FAILED", f"ltp={raw_price:.2f} >= vwap={vwap:.2f}",
                 )
                 return
 
-        # Nifty 50 regime confirmation
-        nifty_ok, nifty_details = self._check_nifty_regime(side)
+        nifty_ok, nifty_details = self._check_nifty_regime_orb(side)
         if not nifty_ok:
-            self._log_skipped_signal(
-                sym, side, raw_price, vwap, orb, "NIFTY_REGIME_MISMATCH", nifty_details
+            self.log_skipped_signal(
+                "ORB", sym, side, raw_price, vwap, orb, "NIFTY_REGIME_MISMATCH", nifty_details
             )
             return
 
         entry_action = "BUY" if side == "LONG" else "SELL"
-        entry_fill = apply_slippage(raw_price, entry_action)
-        sl = self._compute_structure_sl(side, entry_fill, orb)
-        qty = self._compute_position_qty(entry_fill, sl)
-        if qty <= 0:
-            self._log_skipped_signal(
-                sym, side, raw_price, vwap, orb, "INSUFFICIENT_BUYING_POWER_OR_QTY", f"entry={entry_fill}, sl={sl}"
-            )
-            return
+        est_fill = apply_slippage(raw_price, entry_action)
+        sl = self._compute_orb_sl(side, est_fill, orb)
+        book.open_position(tok, sym, sector, side, raw_price, sl, vwap, trigger_source, orb)
 
-        initial_risk = abs(entry_fill - sl)
-        pos = Position(
-            token=tok,
-            symbol=sym,
-            side=side,
-            qty=qty,
-            raw_entry=raw_price,
-            entry_fill=entry_fill,
-            initial_sl=sl,
-            sl=sl,
-            initial_risk=initial_risk,
-            best_price=entry_fill,
-            entry_time=now_ist().strftime("%Y-%m-%d %H:%M:%S"),
-        )
-        self.positions[tok] = pos
-        self.trades_per_symbol[sym] = self.trades_per_symbol.get(sym, 0) + 1
-
-        notional = entry_fill * qty
-        risk_rs = initial_risk * qty
-        log(
-            f"[ENTRY {side} | {trigger_source}] {sym} | Qty: {qty} | "
-            f"Raw: ₹{raw_price:.2f} -> Fill: ₹{entry_fill:.2f} | "
-            f"SL: ₹{sl:.2f} (1R=₹{risk_rs:.0f}) | Notional: ₹{notional:,.0f} | VWAP: ₹{vwap:.2f}"
-        )
-
-    def _manage_open_position_tick(self, tok: str, ltp: float) -> None:
-        pos = self.positions.get(tok)
+    def _manage_orb_tick(self, tok: str, ltp: float) -> None:
+        book = self.books["ORB"]
+        pos = book.positions.get(tok)
         if not pos:
             return
 
-        # 1. Check stop-loss hit first (always tick-level for capital protection)
         if (pos.side == "LONG" and ltp <= pos.sl) or (pos.side == "SHORT" and ltp >= pos.sl):
             reason_map = {
                 "INITIAL": "STOP_LOSS",
                 "BREAKEVEN": "BREAKEVEN_STOP",
                 "TRAILING": "TRAILING_STOP",
             }
-            self._close_position(tok, ltp, reason_map.get(pos.stage, "STOP_LOSS"))
+            book.close_position(tok, ltp, reason_map.get(pos.stage, "STOP_LOSS"))
             return
 
-        # 2. Update favorable extreme & R-multiple
         if pos.side == "LONG":
             if ltp > pos.best_price:
                 pos.best_price = ltp
@@ -866,7 +1402,6 @@ class PaperTradingEngine:
                 pos.best_price = ltp
             r_mult = (pos.entry_fill - pos.best_price) / pos.initial_risk
 
-        # 3. At +1.0R -> Move SL to breakeven (+ estimated charges & exit slippage buffer)
         if r_mult >= CONFIG["BREAKEVEN_TRIGGER_R"] and pos.stage == "INITIAL":
             est = calculate_intraday_charges(pos.side, pos.entry_fill, pos.entry_fill, pos.qty)
             buffer_per_share = (est["total_charges"] / pos.qty) + (pos.entry_fill * CONFIG["SLIPPAGE_PCT"])
@@ -879,9 +1414,8 @@ class PaperTradingEngine:
                 if be_sl < pos.sl:
                     pos.sl = be_sl
             pos.stage = "BREAKEVEN"
-            log(f"[SL -> BREAKEVEN] {pos.symbol} ({pos.side}) reached +{r_mult:.2f}R | New SL: ₹{pos.sl:.2f}")
+            log(f"[ORB | SL -> BREAKEVEN] {pos.symbol} ({pos.side}) reached +{r_mult:.2f}R | New SL: ₹{pos.sl:.2f}")
 
-        # 4. Above +1.5R -> Dynamic trailing stop behind running high/low
         if r_mult >= CONFIG["TRAIL_TRIGGER_R"]:
             trail_pct = CONFIG["TRAIL_PCT"]
             old_sl = pos.sl
@@ -897,77 +1431,139 @@ class PaperTradingEngine:
             if pos.stage != "TRAILING":
                 pos.stage = "TRAILING"
                 log(
-                    f"[TRAIL ACTIVE] {pos.symbol} ({pos.side}) at +{r_mult:.2f}R | "
+                    f"[ORB | TRAIL ACTIVE] {pos.symbol} ({pos.side}) at +{r_mult:.2f}R | "
                     f"Best: ₹{pos.best_price:.2f} | Trailing SL: ₹{pos.sl:.2f}"
                 )
             elif pos.sl != old_sl:
                 log(
-                    f"[TRAIL RATCHET] {pos.symbol} ({pos.side}) | "
+                    f"[ORB | TRAIL RATCHET] {pos.symbol} ({pos.side}) | "
                     f"Best: ₹{pos.best_price:.2f} | SL: ₹{old_sl:.2f} -> ₹{pos.sl:.2f}"
                 )
 
-    def _close_position(self, tok: str, raw_exit: float, reason: str) -> None:
-        pos = self.positions.pop(tok, None)
+    # -------------------------------------------------------------------------
+    # STRATEGY B: VWAP MEAN REVERSION ENTRY & TICK MANAGEMENT
+    # -------------------------------------------------------------------------
+    def _compute_reversion_sl(self, side: str, entry_fill: float, bar: SyntheticCandle) -> float:
+        buf = CONFIG["REV_SL_EXTREME_BUFFER_PCT"]
+        if side == "LONG":
+            raw_sl = bar.low * (1.0 - buf)
+            dist_pct = (entry_fill - raw_sl) / entry_fill
+            clamped = min(max(dist_pct, CONFIG["REV_SL_MIN_PCT"]), CONFIG["REV_SL_MAX_PCT"])
+            return round(entry_fill * (1.0 - clamped), 2)
+        else:
+            raw_sl = bar.high * (1.0 + buf)
+            dist_pct = (raw_sl - entry_fill) / entry_fill
+            clamped = min(max(dist_pct, CONFIG["REV_SL_MIN_PCT"]), CONFIG["REV_SL_MAX_PCT"])
+            return round(entry_fill * (1.0 + clamped), 2)
+
+    def _evaluate_reversion_candle(
+        self,
+        tok: str,
+        closed_bar: SyntheticCandle,
+        live_ltp: float,
+        live_vwap: float,
+        rsi_val: Optional[float],
+    ) -> None:
+        t_now = now_ist().time()
+        if t_now < CONFIG["REV_START_TIME"] or t_now >= CONFIG["SQUARE_OFF_TIME"]:
+            return
+        if rsi_val is None or live_vwap <= 0 or closed_bar.vwap <= 0:
+            return
+
+        dist_from_vwap = (closed_bar.close - closed_bar.vwap) / closed_bar.vwap
+        min_dist = CONFIG["REV_MIN_VWAP_DIST_PCT"]
+
+        # Short fade: overextended above VWAP + overbought RSI + red reversal candle closing back down
+        side: Optional[str] = None
+        if (
+            dist_from_vwap >= min_dist
+            and rsi_val >= CONFIG["REV_RSI_OVERBOUGHT"]
+            and closed_bar.close < closed_bar.open
+            and live_ltp > live_vwap
+        ):
+            side = "SHORT"
+        # Long fade: overextended below VWAP + oversold RSI + green reversal candle closing back up
+        elif (
+            dist_from_vwap <= -min_dist
+            and rsi_val <= CONFIG["REV_RSI_OVERSOLD"]
+            and closed_bar.close > closed_bar.open
+            and live_ltp < live_vwap
+        ):
+            side = "LONG"
+
+        if side is None:
+            return
+
+        book = self.books["VWAP_REVERSION"]
+        orb = self.orb_data[tok]
+        sym = orb.symbol
+        sector = self.get_sector(sym)
+
+        if not book.check_common_entry_guards(
+            tok, sym, sector, side, live_ltp, live_vwap, orb, CONFIG["REV_ENTRY_CUTOFF_TIME"]
+        ):
+            return
+
+        nifty_ok, nifty_details = self._check_nifty_guard_reversion(side)
+        if not nifty_ok:
+            self.log_skipped_signal(
+                "VWAP_REVERSION", sym, side, live_ltp, live_vwap, orb,
+                "NIFTY_RUNAWAY_TREND", f"{nifty_details}, rsi={rsi_val:.1f}, dist={dist_from_vwap*100:+.2f}%",
+            )
+            return
+
+        entry_action = "BUY" if side == "LONG" else "SELL"
+        est_fill = apply_slippage(live_ltp, entry_action)
+        sl = self._compute_reversion_sl(side, est_fill, closed_bar)
+        trigger = f"VWAP_{dist_from_vwap*100:+.2f}%_RSI_{rsi_val:.0f}"
+        book.open_position(tok, sym, sector, side, live_ltp, sl, live_vwap, trigger, orb)
+
+    def _manage_reversion_tick(self, tok: str, ltp: float, vwap: float) -> None:
+        book = self.books["VWAP_REVERSION"]
+        pos = book.positions.get(tok)
         if not pos:
             return
 
-        exit_action = "SELL" if pos.side == "LONG" else "BUY"
-        exit_fill = apply_slippage(raw_exit, exit_action)
+        # 1. Tick-level hard stop-loss check
+        if (pos.side == "LONG" and ltp <= pos.sl) or (pos.side == "SHORT" and ltp >= pos.sl):
+            reason = "BREAKEVEN_STOP" if pos.stage == "BREAKEVEN" else "STOP_LOSS"
+            book.close_position(tok, ltp, reason)
+            return
 
-        if pos.side == "LONG":
-            raw_gross_pnl = (raw_exit - pos.raw_entry) * pos.qty
-            fill_gross_pnl = (exit_fill - pos.entry_fill) * pos.qty
-            r_realized = (exit_fill - pos.entry_fill) / pos.initial_risk
-        else:
-            raw_gross_pnl = (pos.raw_entry - raw_exit) * pos.qty
-            fill_gross_pnl = (pos.entry_fill - exit_fill) * pos.qty
-            r_realized = (pos.entry_fill - exit_fill) / pos.initial_risk
+        # 2. Primary Take-Profit: Price snapped back to live VWAP
+        if vwap > 0:
+            if (pos.side == "LONG" and ltp >= vwap) or (pos.side == "SHORT" and ltp <= vwap):
+                book.close_position(tok, ltp, "VWAP_TARGET_HIT")
+                return
 
-        slippage_cost = raw_gross_pnl - fill_gross_pnl
-        charges = calculate_intraday_charges(pos.side, pos.entry_fill, exit_fill, pos.qty)
-        net_pnl = round(fill_gross_pnl - charges["total_charges"], 2)
-
-        self.realized_pnl += net_pnl
-        if net_pnl < 0 and reason == "STOP_LOSS":
-            self.consecutive_stop_outs += 1
-        elif net_pnl > 0:
-            self.consecutive_stop_outs = 0
-
-        record = {
-            "entry_time": pos.entry_time,
-            "exit_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
-            "symbol": pos.symbol,
-            "side": pos.side,
-            "qty": pos.qty,
-            "raw_entry": round(pos.raw_entry, 2),
-            "entry_fill": round(pos.entry_fill, 2),
-            "raw_exit": round(raw_exit, 2),
-            "exit_fill": round(exit_fill, 2),
-            "initial_sl": round(pos.initial_sl, 2),
-            "final_sl": round(pos.sl, 2),
-            "r_multiple": round(r_realized, 2),
-            "raw_gross_pnl": round(raw_gross_pnl, 2),
-            "slippage_cost": round(slippage_cost, 2),
-            "brokerage": charges["brokerage"],
-            "stt": charges["stt"],
-            "exchange_sebi_gst": charges["exchange_sebi_gst"],
-            "stamp_duty": charges["stamp_duty"],
-            "total_charges": charges["total_charges"],
-            "net_pnl": net_pnl,
-            "reason": reason,
-        }
-        self.trade_log.append(record)
-        self._append_csv_row(CONFIG["TRADE_REPORT_CSV"], TRADE_CSV_FIELDS, record)
-
-        log(
-            f"[EXIT {pos.side} - {reason}] {pos.symbol} | Raw: ₹{raw_exit:.2f} -> Fill: ₹{exit_fill:.2f} | "
-            f"R: {r_realized:+.2f}R | Charges: ₹{charges['total_charges']:.2f} | "
-            f"Slip: ₹{slippage_cost:.2f} | Net P&L: ₹{net_pnl:+.2f}"
-        )
-        self._update_drawdown_and_circuit_breaker()
+        # 3. Breakeven protection once 60% of initial distance back to VWAP is covered
+        if pos.stage == "INITIAL" and pos.entry_vwap > 0:
+            init_gap = abs(pos.entry_vwap - pos.entry_fill)
+            if init_gap > 0:
+                progress = (
+                    (ltp - pos.entry_fill) / init_gap
+                    if pos.side == "LONG"
+                    else (pos.entry_fill - ltp) / init_gap
+                )
+                if progress >= CONFIG["REV_BE_PROGRESS_PCT"]:
+                    est = calculate_intraday_charges(pos.side, pos.entry_fill, pos.entry_fill, pos.qty)
+                    buffer_per_share = (est["total_charges"] / pos.qty) + (pos.entry_fill * CONFIG["SLIPPAGE_PCT"])
+                    if pos.side == "LONG":
+                        be_sl = round(min(pos.entry_fill + buffer_per_share, ltp - 0.05), 2)
+                        if be_sl > pos.sl:
+                            pos.sl = be_sl
+                    else:
+                        be_sl = round(max(pos.entry_fill - buffer_per_share, ltp + 0.05), 2)
+                        if be_sl < pos.sl:
+                            pos.sl = be_sl
+                    pos.stage = "BREAKEVEN"
+                    log(
+                        f"[VWAP_REVERSION | SL -> BREAKEVEN] {pos.symbol} ({pos.side}) "
+                        f"covered {progress*100:.0f}% to VWAP | New SL: ₹{pos.sl:.2f}"
+                    )
 
     # -------------------------------------------------------------------------
-    # Synthetic Candle Aggregator & Tick Processing
+    # Shared Synthetic Candle Aggregator & Tick Processing
     # -------------------------------------------------------------------------
     def _update_candle_and_handle_close(
         self,
@@ -997,41 +1593,48 @@ class PaperTradingEngine:
             current.close_time = tick_dt
             return
 
-        # Previous candle just closed -> evaluate candle-close triggers
+        # Previous 1-minute candle just closed
         closed_bar = current
         self.active_candles[tok] = SyntheticCandle(
             bucket=bucket, open=ltp, high=ltp, low=ltp, close=ltp,
             vwap=vwap, volume=volume, close_time=tick_dt,
         )
 
-        # 1. Trailing VWAP cross exit on confirmed candle close
-        pos = self.positions.get(tok)
+        # Always update Wilder RSI(14) from 09:15 onward so it's warm by 09:35
+        rsi_val = self.rsi_trackers[tok].update(closed_bar.close)
+
+        t_now = tick_dt.time()
+        if t_now < CONFIG["ORB_END_TIME"] or t_now >= CONFIG["SQUARE_OFF_TIME"]:
+            return
+
+        # --- Strategy A (ORB): Trailing VWAP Cross Exit ---
+        orb_book = self.books["ORB"]
+        orb_pos = orb_book.positions.get(tok)
         if (
-            pos
-            and pos.stage == "TRAILING"
+            orb_pos
+            and orb_pos.stage == "TRAILING"
             and CONFIG["TRAIL_EXIT_ON_VWAP_CROSS"]
             and closed_bar.vwap > 0
         ):
-            if pos.side == "LONG" and closed_bar.close < closed_bar.vwap:
-                self._close_position(tok, ltp, "VWAP_TRAIL_EXIT")
-                return
-            if pos.side == "SHORT" and closed_bar.close > closed_bar.vwap:
-                self._close_position(tok, ltp, "VWAP_TRAIL_EXIT")
-                return
+            if orb_pos.side == "LONG" and closed_bar.close < closed_bar.vwap:
+                orb_book.close_position(tok, ltp, "VWAP_TRAIL_EXIT")
+                orb_pos = None
+            elif orb_pos.side == "SHORT" and closed_bar.close > closed_bar.vwap:
+                orb_book.close_position(tok, ltp, "VWAP_TRAIL_EXIT")
+                orb_pos = None
 
-        # 2. Confirmed candle-close breakout entry
-        if CONFIG["REQUIRE_CANDLE_CLOSE"] and self.orb_finalized:
+        # --- Strategy A (ORB): Confirmed Candle-Close Breakout Entry ---
+        if CONFIG["REQUIRE_CANDLE_CLOSE"] and self.orb_finalized and orb_pos is None:
             orb = self.orb_data.get(tok)
-            if not orb or not orb.locked or not orb.eligible:
-                return
-            buf = CONFIG["BREAKOUT_BUFFER_PCT"]
-            long_trigger = orb.high * (1.0 + buf)
-            short_trigger = orb.low * (1.0 - buf)
+            if orb and orb.locked and orb.eligible:
+                buf = CONFIG["BREAKOUT_BUFFER_PCT"]
+                if closed_bar.close >= orb.high * (1.0 + buf):
+                    self._try_enter_orb(tok, "LONG", ltp, vwap, f"{tf}M_CLOSE")
+                elif closed_bar.close <= orb.low * (1.0 - buf):
+                    self._try_enter_orb(tok, "SHORT", ltp, vwap, f"{tf}M_CLOSE")
 
-            if closed_bar.close >= long_trigger:
-                self._try_enter_position(tok, "LONG", ltp, vwap, f"{tf}M_CLOSE")
-            elif closed_bar.close <= short_trigger:
-                self._try_enter_position(tok, "SHORT", ltp, vwap, f"{tf}M_CLOSE")
+        # --- Strategy B (VWAP_REVERSION): Overextended Reversal Candle Entry ---
+        self._evaluate_reversion_candle(tok, closed_bar, ltp, vwap, rsi_val)
 
     def on_tick(self, message: Dict[str, Any]) -> None:
         if self.shutdown_event.is_set():
@@ -1054,7 +1657,6 @@ class PaperTradingEngine:
         with self.lock:
             self.latest_ticks[tok] = {"ltp": ltp, "vwap": vwap, "volume": float(vol)}
 
-            # Track Nifty 50 index state separately
             if tok == self.nifty_token:
                 if t_now >= CONFIG["MARKET_OPEN_TIME"]:
                     self.nifty_twap_sum += ltp
@@ -1070,8 +1672,11 @@ class PaperTradingEngine:
             if tok not in self.watchlist:
                 return
 
-            # Pre-09:30 tick fallback accumulation
-            if CONFIG["MARKET_OPEN_TIME"] <= t_now < CONFIG["ORB_END_TIME"]:
+            if t_now < CONFIG["MARKET_OPEN_TIME"] or t_now >= CONFIG["SQUARE_OFF_TIME"]:
+                return
+
+            # Pre-09:30 tick fallback accumulation + RSI candle warm-up
+            if t_now < CONFIG["ORB_END_TIME"]:
                 orb = self.orb_data[tok]
                 if not orb.locked:
                     if orb.open_price == 0.0:
@@ -1080,85 +1685,98 @@ class PaperTradingEngine:
                     orb.low = min(orb.low, ltp)
                     orb.close_price = ltp
                     orb.orb_volume = max(orb.orb_volume, vol)
+                self._update_candle_and_handle_close(tok, ltp, vwap, vol, tick_dt)
                 return
 
-            if t_now >= CONFIG["SQUARE_OFF_TIME"]:
-                return
+            # Manage open positions on every tick (both strategies independently)
+            if tok in self.books["ORB"].positions:
+                self._manage_orb_tick(tok, ltp)
+            if tok in self.books["VWAP_REVERSION"].positions:
+                self._manage_reversion_tick(tok, ltp, vwap)
 
-            # Manage open position SL / trailing on every tick
-            if tok in self.positions:
-                self._manage_open_position_tick(tok, ltp)
-
-            # Update synthetic candle & evaluate candle-close triggers
+            # Update shared 1-minute candle & evaluate both strategies on candle close
             self._update_candle_and_handle_close(tok, ltp, vwap, vol, tick_dt)
 
-            # Optional immediate buffered-tick breakout mode (if candle close disabled)
-            if not CONFIG["REQUIRE_CANDLE_CLOSE"] and self.orb_finalized and tok not in self.positions:
+            # Optional immediate buffered-tick breakout mode for ORB
+            if not CONFIG["REQUIRE_CANDLE_CLOSE"] and self.orb_finalized and tok not in self.books["ORB"].positions:
                 orb = self.orb_data[tok]
                 if orb.locked and orb.eligible:
                     buf = CONFIG["BREAKOUT_BUFFER_PCT"]
                     if ltp >= orb.high * (1.0 + buf):
-                        self._try_enter_position(tok, "LONG", ltp, vwap, "TICK_BUF")
+                        self._try_enter_orb(tok, "LONG", ltp, vwap, "TICK_BUF")
                     elif ltp <= orb.low * (1.0 - buf):
-                        self._try_enter_position(tok, "SHORT", ltp, vwap, "TICK_BUF")
+                        self._try_enter_orb(tok, "SHORT", ltp, vwap, "TICK_BUF")
 
-            self._update_drawdown_and_circuit_breaker()
+            for book in self.books.values():
+                book.update_drawdown_and_circuit_breaker()
 
     # -------------------------------------------------------------------------
-    # Square-Off, Summary & Graceful Shutdown
+    # Square-Off, Persistent State Commit, Scoreboard & Shutdown
     # -------------------------------------------------------------------------
     def square_off_all(self, reason: str) -> None:
         with self.lock:
-            for open_tok in list(self.positions.keys()):
-                pos = self.positions[open_tok]
-                sq_px = self.latest_ticks.get(open_tok, {}).get("ltp", pos.raw_entry)
-                self._close_position(open_tok, sq_px, reason)
+            for book in self.books.values():
+                book.square_off_all(reason)
 
-    def print_daily_summary(self) -> None:
-        with self.lock:
-            total = len(self.trade_log)
-            wins = [t for t in self.trade_log if t["net_pnl"] > 0]
-            losses = [t for t in self.trade_log if t["net_pnl"] < 0]
-            win_rate = (len(wins) / total * 100.0) if total else 0.0
+    def _update_and_persist_state(self, reason: str) -> Dict[str, Dict[str, Any]]:
+        today_str = now_ist().strftime("%Y-%m-%d")
+        summaries: Dict[str, Dict[str, Any]] = {}
+        is_new_session = (self.paper_state.get("last_session_date") != today_str) and (
+            reason != "STARTED_AFTER_SQUARE_OFF"
+        )
 
-            raw_gross = sum(t["raw_gross_pnl"] for t in self.trade_log)
-            total_slip = sum(t["slippage_cost"] for t in self.trade_log)
-            total_charges = sum(t["total_charges"] for t in self.trade_log)
-            net_pnl = sum(t["net_pnl"] for t in self.trade_log)
+        for name, book in self.books.items():
+            metrics = book.compute_daily_metrics()
+            summaries[name] = metrics
+            st = self.paper_state["strategies"][name]
+            st["current_balance"] = round(book.current_equity, 2)
+            st["cumulative_trades"] += metrics["total"]
+            st["cumulative_wins"] += metrics["wins"]
+            st["cumulative_losses"] += metrics["losses"]
+            st["cumulative_net_pnl"] = round(st["cumulative_net_pnl"] + metrics["net_pnl"], 2)
+            st["cumulative_charges"] = round(st["cumulative_charges"] + metrics["charges"], 2)
+            st["cumulative_slippage"] = round(st["cumulative_slippage"] + metrics["slippage"], 2)
+            if is_new_session:
+                st["sessions_completed"] += 1
 
-            gross_win = sum(t["net_pnl"] for t in wins)
-            gross_loss = abs(sum(t["net_pnl"] for t in losses))
-            if gross_loss > 0:
-                pf_str = f"{gross_win / gross_loss:.2f}"
-            elif gross_win > 0:
-                pf_str = "INF"
-            else:
-                pf_str = "0.00"
+        if reason != "STARTED_AFTER_SQUARE_OFF":
+            self.paper_state["last_session_date"] = today_str
+            save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
 
-            dd_pct = (self.max_intraday_drawdown / CONFIG["CAPITAL"]) * 100.0
-            roi_pct = (net_pnl / CONFIG["CAPITAL"]) * 100.0
+        return summaries
 
-            rows = [
-                ("Session Date", now_ist().strftime("%Y-%m-%d")),
-                ("Total Trades", f"{total} (Wins: {len(wins)}, Losses: {len(losses)})"),
-                ("Win Rate", f"{win_rate:.1f}%"),
-                ("Gross P&L (Raw)", f"₹{raw_gross:+,.2f}"),
-                ("Total Slippage", f"₹{total_slip:,.2f}"),
-                ("Total Charges (Brok + Statutory)", f"₹{total_charges:,.2f}"),
-                ("Net P&L", f"₹{net_pnl:+,.2f} ({roi_pct:+.2f}%)"),
-                ("Profit Factor", pf_str),
-                ("Max Intraday Drawdown", f"₹{self.max_intraday_drawdown:,.2f} ({dd_pct:.2f}%)"),
-                ("Circuit Breaker Triggered", "YES - " + self.circuit_breaker_reason if self.circuit_breaker_triggered else "NO"),
-                ("Filtered / Skipped Setups Logged", str(self.skipped_count)),
-            ]
+    def print_daily_scoreboard(self, summaries: Dict[str, Dict[str, Any]]) -> None:
+        orb = summaries["ORB"]
+        rev = summaries["VWAP_REVERSION"]
+        orb_st = self.paper_state["strategies"]["ORB"]
+        rev_st = self.paper_state["strategies"]["VWAP_REVERSION"]
 
-            sep = "+" + "-" * 34 + "+" + "-" * 42 + "+"
-            print("\n" + sep, flush=True)
-            print(f"| {'DAILY INTRADAY PAPER TRADING SUMMARY':^75} |", flush=True)
-            print(sep, flush=True)
-            for k, v in rows:
-                print(f"| {k:<32} | {v:<40} |", flush=True)
-            print(sep + "\n", flush=True)
+        orb_cum_roi = ((orb_st["current_balance"] / orb_st["starting_capital"]) - 1.0) * 100.0
+        rev_cum_roi = ((rev_st["current_balance"] / rev_st["starting_capital"]) - 1.0) * 100.0
+
+        rows = [
+            ("Session Date", now_ist().strftime("%Y-%m-%d"), f"Day {orb_st['sessions_completed']}"),
+            ("Starting Day Balance", f"₹{self.books['ORB'].starting_day_balance:,.2f}", f"₹{self.books['VWAP_REVERSION'].starting_day_balance:,.2f}"),
+            ("Trades (W / L)", f"{orb['total']} ({orb['wins']}W / {orb['losses']}L)", f"{rev['total']} ({rev['wins']}W / {rev['losses']}L)"),
+            ("Win Rate", f"{orb['win_rate']:.1f}%", f"{rev['win_rate']:.1f}%"),
+            ("Raw Gross P&L", f"₹{orb['raw_gross']:+,.2f}", f"₹{rev['raw_gross']:+,.2f}"),
+            ("Friction (Chg + Slip)", f"₹{orb['friction']:,.2f}", f"₹{rev['friction']:,.2f}"),
+            ("Today Net P&L", f"₹{orb['net_pnl']:+,.2f} ({orb['roi_pct']:+.2f}%)", f"₹{rev['net_pnl']:+,.2f} ({rev['roi_pct']:+.2f}%)"),
+            ("Profit Factor", orb["pf_str"], rev["pf_str"]),
+            ("Max Intraday DD", f"₹{orb['max_dd']:,.2f} ({orb['dd_pct']:.2f}%)", f"₹{rev['max_dd']:,.2f} ({rev['dd_pct']:.2f}%)"),
+            ("Circuit Breaker", "YES" if orb["cb"] else "NO", "YES" if rev["cb"] else "NO"),
+            ("Cumulative Balance", f"₹{orb_st['current_balance']:,.2f} ({orb_cum_roi:+.2f}%)", f"₹{rev_st['current_balance']:,.2f} ({rev_cum_roi:+.2f}%)"),
+            ("Cumulative Trades", str(orb_st["cumulative_trades"]), str(rev_st["cumulative_trades"])),
+        ]
+
+        sep = "+" + "-" * 24 + "+" + "-" * 28 + "+" + "-" * 28 + "+"
+        print("\n" + sep, flush=True)
+        print(f"| {'METRIC':<22} | {'ORB (MOMENTUM)':<26} | {'VWAP_REVERSION (FADE)':<26} |", flush=True)
+        print(sep, flush=True)
+        for k, v1, v2 in rows:
+            print(f"| {k:<22} | {v1:<26} | {v2:<26} |", flush=True)
+        print(sep, flush=True)
+        print(f"Filtered / Skipped Setups Logged Today: {self.skipped_count}\n", flush=True)
 
     def graceful_shutdown(self, reason: str, ws_holder: Optional[Dict[str, Any]] = None) -> None:
         with self.lock:
@@ -1169,7 +1787,17 @@ class PaperTradingEngine:
 
         log(f"Initiating graceful shutdown ({reason})...")
         self.square_off_all(reason)
-        self.print_daily_summary()
+
+        with self.lock:
+            summaries = self._update_and_persist_state(reason)
+            self.print_daily_scoreboard(summaries)
+
+        if reason != "STARTED_AFTER_SQUARE_OFF":
+            self.notifier.notify_eod_summary(
+                now_ist().strftime("%Y-%m-%d"),
+                summaries,
+                self.paper_state,
+            )
 
         if ws_holder and ws_holder.get("sws") is not None:
             try:
@@ -1177,20 +1805,19 @@ class PaperTradingEngine:
             except Exception as exc:
                 log(f"WebSocket close warning: {exc}")
 
-        log(f"Reports flushed: {CONFIG['TRADE_REPORT_CSV']}, {CONFIG['SKIPPED_SIGNALS_CSV']}")
+        log(
+            f"Saved: {CONFIG['STATE_FILE']}, {CONFIG['MASTER_LEDGER_CSV']}, "
+            f"{CONFIG['TRADE_REPORT_CSV']}, {CONFIG['SKIPPED_SIGNALS_CSV']}"
+        )
 
 
 # =============================================================================
 # BACKGROUND SCHEDULER / WATCHDOG & AUTO-RECONNECTING WEBSOCKET RUNNER
 # =============================================================================
 def start_background_threads(
-    engine: PaperTradingEngine,
+    engine: DualStrategyEngine,
     ws_holder: Dict[str, Any],
 ) -> None:
-    """
-    1. ORB Finalizer thread: triggers strict < 09:30 backfill & in-play ranking at 09:30:05 IST.
-    2. Watchdog thread: guarantees 15:10 IST square-off & clean process exit even if ticks stall.
-    """
     def orb_scheduler_worker() -> None:
         while not engine.shutdown_event.is_set() and not engine.orb_finalized:
             now = now_ist()
@@ -1209,7 +1836,6 @@ def start_background_threads(
         while not engine.shutdown_event.is_set():
             if now_ist().time() >= CONFIG["SQUARE_OFF_TIME"]:
                 engine.graceful_shutdown("15:10_WATCHDOG_SQUARE_OFF", ws_holder)
-                # Give main loop a few seconds to exit cleanly; force exit if WS socket hangs
                 time.sleep(5)
                 os._exit(0)
             time.sleep(CONFIG["WATCHDOG_POLL_SEC"])
@@ -1220,13 +1846,9 @@ def start_background_threads(
 
 def run_websocket_with_reconnect(
     session_mgr: AngelSessionManager,
-    engine: PaperTradingEngine,
+    engine: DualStrategyEngine,
     ws_holder: Dict[str, Any],
 ) -> None:
-    """
-    Maintains a Mode 2 (Quote) SmartWebSocketV2 connection until shutdown_event is set.
-    Reconnects with exponential backoff without losing ORB or position state.
-    """
     sub_tokens = list(engine.watchlist.keys())
     if CONFIG["USE_NIFTY_REGIME_FILTER"] and engine.nifty_token not in sub_tokens:
         sub_tokens.append(engine.nifty_token)
@@ -1299,6 +1921,13 @@ def main() -> None:
     client_id = os.environ["CLIENT_ID"]
     mpin = os.environ["MPIN"]
     totp_secret = os.environ["TOTP_SECRET"]
+    discord_webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+
+    notifier = DiscordNotifier(discord_webhook)
+    if notifier.enabled:
+        log("Discord webhook alerts ENABLED (trade exits + circuit breakers + 15:10 EOD summary).")
+    else:
+        log("DISCORD_WEBHOOK_URL not set; running with CSV + GitHub logs only.")
 
     session_mgr = AngelSessionManager(api_key, client_id, mpin, totp_secret)
     watchlist = resolve_watchlist_tokens(
@@ -1307,10 +1936,9 @@ def main() -> None:
         CONFIG["SYMBOL_ALIASES"],
     )
 
-    engine = PaperTradingEngine(session_mgr, watchlist)
+    engine = DualStrategyEngine(session_mgr, watchlist, notifier)
     ws_holder: Dict[str, Any] = {"sws": None}
 
-    # Register POSIX signal handlers for crash-safe exits (SIGTERM from GitHub Actions, Ctrl+C)
     def handle_signal(signum: int, frame: Any) -> None:
         sig_name = signal.Signals(signum).name
         engine.graceful_shutdown(f"SIGNAL_{sig_name}", ws_holder)
@@ -1319,22 +1947,18 @@ def main() -> None:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    # Exit cleanly if manually triggered after 15:10 IST
     if now_ist().time() >= CONFIG["SQUARE_OFF_TIME"]:
         engine.graceful_shutdown("STARTED_AFTER_SQUARE_OFF", ws_holder)
         return
 
-    # Fetch 5-day 09:15-09:30 historical volume baselines for RVOL ranking
     engine.fetch_historical_rvol_baselines()
 
-    # If started late (>= 09:30:05), backfill ORB and rank watchlist immediately
     if now_ist().time() >= CONFIG["ORB_END_TIME"]:
         engine.finalize_orb_and_rank_watchlist()
 
     start_background_threads(engine, ws_holder)
     run_websocket_with_reconnect(session_mgr, engine, ws_holder)
 
-    # Final safety flush in case connect loop exited normally
     engine.graceful_shutdown("SESSION_COMPLETE", ws_holder)
 
 
