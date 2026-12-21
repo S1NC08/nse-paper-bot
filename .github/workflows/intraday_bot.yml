@@ -1,9 +1,6 @@
 name: Intraday Paper Bot
 
 on:
-  schedule:
-    # 03:50 UTC = 09:20 AM IST (Mon-Fri). Fits 09:20 -> 15:10 IST cleanly inside GitHub's 360-min hard limit.
-    - cron: '50 3 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -12,7 +9,7 @@ permissions:
 jobs:
   trade:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
 
     steps:
       - name: Checkout repository
@@ -24,7 +21,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install --no-cache-dir smartapi-python pyotp logzero websocket-client requests
+        run: pip install --no-cache-dir smartapi-python pyotp logzero websocket-client requests yfinance pandas
 
       - name: Run Dual-Strategy Intraday Paper Bot
         env:
