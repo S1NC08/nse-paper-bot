@@ -1,8 +1,8 @@
 """
 Angel One SmartAPI Dual-Strategy Intraday Paper-Trading Bot
 Strategies:
-  1. ORB            (15-min Opening Range Breakout — Momentum)
-  2. VWAP_REVERSION (Intraday Overextension Fade back to Live VWAP — Mean Reversion)
+1. ORB            (15-min Opening Range Breakout — Momentum)
+2. VWAP_REVERSION (Intraday Overextension Fade back to Live VWAP — Mean Reversion)
 
 Strictly PAPER TRADING ONLY — zero live order placement calls.
 Single SmartAPI login + single Mode 2 WebSocket feeding two isolated paper books.
@@ -24,9 +24,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
 
+import pandas as pd
 import pyotp
 from SmartApi import SmartConnect
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+import yfinance as yf
 
 # =============================================================================
 # STRATEGY & EXECUTION CONFIGURATION
@@ -46,9 +48,9 @@ CONFIG: Dict[str, Any] = {
     "REV_MAX_TRADES_PER_SYMBOL": 2,        # Allow up to 2 fades per stock/day for mean reversion
     "REV_SYMBOL_COOLDOWN_SEC": 900,        # 15-min cooldown before re-entering same stock in REV
 
-    # --- Watchlist (22 Liquid Large-Cap & F&O Midcap NSE Equities) ---
+    # --- Watchlist (23 Liquid Large-Cap & F&O Midcap NSE Equities) ---
     "WATCHLIST_SYMBOLS": [
-        # Original 14 Large / High-Beta Names
+        # Original 15 Large / High-Beta Names
         "TMPV",
         "ADANIENT",
         "TRENT",
@@ -104,17 +106,20 @@ CONFIG: Dict[str, Any] = {
         "INDHOTEL": "HOSPITALITY",
     },
     "ENABLE_IN_PLAY_RANKING": True,
-    "TOP_N_IN_PLAY": 10,                   # ORB focuses on top 10 ranked stocks; REV scans all 22
+    "TOP_N_IN_PLAY": 10,                   # ORB focuses on top 10 ranked stocks; REV scans all 23
     "RVOL_LOOKBACK_DAYS": 5,               # Prior trading days for 09:15-09:30 average volume
 
     # --- Session Timings (IST) ---
     "MARKET_OPEN_TIME": dtime(9, 15),
     "ORB_END_TIME": dtime(9, 30),
-    "ORB_BACKFILL_DELAY_SEC": 5,           # Wait until 09:30:05 so 09:25 bar finalizes on server
+    "ORB_BACKFILL_DELAY_SEC": 5,           # Wait until 09:30:05 before locking ORB
     "ORB_ENTRY_CUTOFF_TIME": dtime(13, 0), # Block new ORB entries after 13:00 IST
     "REV_START_TIME": dtime(9, 35),        # Let VWAP & RSI(14) stabilize before fading
-    "REV_ENTRY_CUTOFF_TIME": dtime(14, 15),# Block new REV entries after 14:15 IST (55-min runway)
-    "SQUARE_OFF_TIME": dtime(15, 10),      # Forced square-off & clean exit at 15:10 IST
+    "REV_ENTRY_CUTOFF_TIME": dtime(14, 15),# Block new REV entries after 14:15 IST
+    "SQUARE_OFF_TIME": dtime(15, 0),       # 15:00 IST keeps 09:13 -> 15:00 inside GitHub's 360-min cap
+
+    # --- Cross-Strategy Execution Guard ---
+    "PREVENT_CROSS_STRATEGY_CONFLICT": True,  # Prevents opposing positions like BHEL short + long
 
     # --- Strategy A: ORB Confirmation & Exit Rules ---
     "ORB_MIN_RANGE_PCT": 0.0035,           # Skip dead chop (< 0.35% 15-min range)
@@ -131,15 +136,16 @@ CONFIG: Dict[str, Any] = {
     "TRAIL_PCT": 0.0065,                   # Trail 0.65% behind running high/low
     "TRAIL_EXIT_ON_VWAP_CROSS": True,      # While trailing, exit on confirmed candle cross of VWAP
 
-    # --- Strategy B: VWAP Mean Reversion Rules ---
+    # --- Strategy B: VWAP Mean Reversion Rules (Tuned to clear MIS friction) ---
     "REV_RSI_PERIOD": 14,                  # 1-minute Wilder RSI period
-    "REV_MIN_VWAP_DIST_PCT": 0.0085,       # Require >= 0.85% stretch away from live VWAP
-    "REV_RSI_OVERBOUGHT": 70.0,            # Short fade requires RSI >= 70
-    "REV_RSI_OVERSOLD": 30.0,              # Long fade requires RSI <= 30
+    "REV_MIN_VWAP_DIST_PCT": 0.0110,       # Require >= 1.10% stretch away from live VWAP
+    "REV_RSI_OVERBOUGHT": 72.0,            # Short fade requires RSI >= 72
+    "REV_RSI_OVERSOLD": 28.0,              # Long fade requires RSI <= 28
     "REV_NIFTY_MAX_TREND_PCT": 0.0075,     # Skip counter-trend fades if Nifty > 0.75% from VWAP/TWAP
     "REV_SL_EXTREME_BUFFER_PCT": 0.0010,   # Place SL 0.10% beyond reversal candle extreme
-    "REV_SL_MIN_PCT": 0.0050,              # Clamp REV SL >= 0.50%
-    "REV_SL_MAX_PCT": 0.0090,              # Clamp REV SL <= 0.90%
+    "REV_SL_MIN_PCT": 0.0075,              # Clamp REV SL >= 0.75% (~₹250+ 1R on ₹33k slot)
+    "REV_SL_MAX_PCT": 0.0120,              # Clamp REV SL <= 1.20%
+    "REV_MIN_REWARD_TO_FRICTION": 2.5,     # Skip fades where VWAP target profit < 2.5x friction
     "REV_BE_PROGRESS_PCT": 0.60,           # Move SL to breakeven once 60% back toward VWAP
 
     # --- Nifty 50 Index Regime Filter ---
@@ -150,13 +156,15 @@ CONFIG: Dict[str, Any] = {
     # --- Daily Circuit Breaker (Independent Per Strategy) ---
     "DAILY_MAX_DRAWDOWN_PCT": 0.025,       # -2.5% of strategy starting-day balance
     "MAX_CONSECUTIVE_LOSSES": 3,           # Halt new entries after 3 consecutive stop-outs
-    "CIRCUIT_BREAKER_HARD_SQUARE_OFF": True,  # True: -2.5% breach immediately closes open trades on that strategy
+    "CIRCUIT_BREAKER_HARD_SQUARE_OFF": True,
 
     # --- Realistic NSE Intraday Costs & Slippage (Angel One) ---
     "SLIPPAGE_PCT": 0.0005,                # 0.05% per side on market fills
-    "BROKERAGE_PER_ORDER": 20.0,           # ₹20 flat per executed order (₹40 round-trip)
+    "BROKERAGE_PER_ORDER": 20.0,           # Cap ₹20 per executed order (or 0.1%, min ₹5)
+    "BROKERAGE_PCT": 0.001,                # 0.1% per executed order
+    "BROKERAGE_MIN_PER_ORDER": 5.0,        # ₹5 minimum brokerage per order
     "STT_SELL_PCT": 0.00025,               # 0.025% on sell-side turnover
-    "NSE_TXN_CHARGE_PCT": 0.0000297,       # 0.00297% on total turnover (NSE cash equity)
+    "NSE_TXN_CHARGE_PCT": 0.0000307,       # 0.00307% on total turnover (NSE cash equity + IPFT)
     "SEBI_FEE_PCT": 0.000001,              # ₹10 per crore (0.0001%) on total turnover
     "STAMP_DUTY_BUY_PCT": 0.00003,         # 0.003% on buy-side turnover
     "GST_PCT": 0.18,                       # 18% GST on brokerage + exchange txn + SEBI fees
@@ -167,12 +175,13 @@ CONFIG: Dict[str, Any] = {
     "TRADE_REPORT_CSV": "angel_intraday_report.csv",
     "SKIPPED_SIGNALS_CSV": "skipped_signals.csv",
     "DISCORD_NOTIFY_ON_EXIT": True,        # Ping Discord on every closed trade (not entries)
-    "DISCORD_NOTIFY_ON_EOD": True,         # Send 15:10 IST head-to-head EOD summary embed
+    "DISCORD_NOTIFY_ON_EOD": True,         # Send EOD head-to-head summary embed
     "DISCORD_NOTIFY_ON_CIRCUIT_BREAKER": True,
 
     # --- Operational Settings ---
     "SCRIP_MASTER_URL": "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
-    "HIST_API_SLEEP_SEC": 0.85,            # Safe pacing (< 3 req/sec Angel One Historical API cap)
+    "HIST_API_SLEEP_SEC": 2.5,             # Fallback-only spacing for SmartAPI getCandleData
+    "WS_ORB_MIN_TICKS": 5,                 # Min pre-09:30 live ticks required to skip SmartAPI backfill
     "WS_RECONNECT_BASE_DELAY_SEC": 3,
     "WS_RECONNECT_MAX_DELAY_SEC": 30,
     "WATCHDOG_POLL_SEC": 2,
@@ -254,7 +263,7 @@ class DiscordNotifier:
                 data=data,
                 headers={
                     "Content-Type": "application/json",
-                    "User-Agent": "AngelPaperBot/2.0",
+                    "User-Agent": "AngelPaperBot/2.1",
                 },
                 method="POST",
             )
@@ -338,6 +347,7 @@ class DiscordNotifier:
             diff = rev_st["current_balance"] - orb_st["current_balance"]
             leader = f"VWAP_REVERSION ahead by ₹{diff:,.2f}"
 
+        sq_lbl = CONFIG["SQUARE_OFF_TIME"].strftime("%H:%M")
         embed = {
             "title": f"📊 EOD Paper Trading Scoreboard — {session_date}",
             "description": f"**20-Day A/B Standings:** {leader}",
@@ -346,7 +356,7 @@ class DiscordNotifier:
                 {"name": "🚀 ORB (Momentum)", "value": fmt_strat(orb, orb_st), "inline": False},
                 {"name": "🧲 VWAP_REVERSION (Mean Reversion)", "value": fmt_strat(rev, rev_st), "inline": False},
             ],
-            "footer": {"text": "Angel One SmartAPI Paper Bot • 15:10 IST Square-Off"},
+            "footer": {"text": f"Angel One SmartAPI Paper Bot • {sq_lbl} IST Square-Off"},
         }
         self.send_sync({"embeds": [embed]})
 
@@ -422,6 +432,13 @@ def apply_slippage(raw_price: float, action: str) -> float:
     return round(raw_price * (1.0 - slip), 2)
 
 
+def _order_brokerage(order_value: float) -> float:
+    cap = float(CONFIG["BROKERAGE_PER_ORDER"])
+    pct_fee = order_value * float(CONFIG["BROKERAGE_PCT"])
+    floor = float(CONFIG["BROKERAGE_MIN_PER_ORDER"])
+    return min(cap, max(floor, pct_fee))
+
+
 def calculate_intraday_charges(
     side: str,
     entry_fill: float,
@@ -436,7 +453,7 @@ def calculate_intraday_charges(
         buy_val = exit_fill * qty
 
     turnover = buy_val + sell_val
-    brokerage = CONFIG["BROKERAGE_PER_ORDER"] * 2.0
+    brokerage = _order_brokerage(buy_val) + _order_brokerage(sell_val)
     stt = sell_val * CONFIG["STT_SELL_PCT"]
     nse_txn = turnover * CONFIG["NSE_TXN_CHARGE_PCT"]
     sebi_fee = turnover * CONFIG["SEBI_FEE_PCT"]
@@ -512,6 +529,8 @@ class ORBState:
     eligible: bool = True
     ineligible_reason: str = ""
     locked: bool = False
+    tick_count: int = 0
+    first_tick_time: Optional[dtime] = None
 
 
 @dataclass
@@ -731,6 +750,16 @@ class StrategyBook:
 
         if tok in self.positions:
             return False
+
+        if CONFIG.get("PREVENT_CROSS_STRATEGY_CONFLICT", True):
+            for other_name, other_book in self.engine.books.items():
+                if other_name != self.name and tok in other_book.positions:
+                    other_side = other_book.positions[tok].side
+                    self.engine.log_skipped_signal(
+                        self.name, sym, side, raw_price, vwap, orb,
+                        "CROSS_STRATEGY_CONFLICT", f"{other_name} already {other_side} {sym}",
+                    )
+                    return False
 
         if self.trades_per_symbol.get(sym, 0) >= self.max_trades_per_symbol:
             return False
@@ -1093,7 +1122,7 @@ class DualStrategyEngine:
         return CONFIG["SECTOR_MAP"].get(symbol.upper(), "OTHER")
 
     # -------------------------------------------------------------------------
-    # Historical Baseline Volume & Strict < 09:30 ORB Backfill
+    # Zero-SmartAPI RVOL Fetcher (yfinance) & WebSocket-First ORB Lock
     # -------------------------------------------------------------------------
     def _parse_candle_time_ist(self, ts_str: str) -> datetime:
         dt = datetime.fromisoformat(ts_str)
@@ -1104,7 +1133,73 @@ class DualStrategyEngine:
     @staticmethod
     def _is_rate_limit_error(text: str) -> bool:
         low = text.lower()
-        return "access rate" in low or "403" in low or "too many" in low
+        return "access rate" in low or "403" in low or "too many" in low or "ab1021" in low
+
+    def _fetch_rvol_via_yfinance(self, symbols: List[str], today_date: Any, lookback: int) -> Dict[str, float]:
+        """Batch-fetch 5-min bars from Yahoo Finance to avoid Angel One AB1021 throttling."""
+        results: Dict[str, float] = {}
+        yf_map: Dict[str, str] = {}
+        for sym in symbols:
+            candidates = CONFIG["SYMBOL_ALIASES"].get(sym, [sym])
+            for cand in candidates:
+                yf_map[f"{cand}.NS"] = sym
+
+        if not yf_map:
+            return results
+
+        try:
+            df = yf.download(
+                tickers=list(yf_map.keys()),
+                period="10d",
+                interval="5m",
+                group_by="ticker",
+                progress=False,
+                auto_adjust=False,
+                threads=True,
+                multi_level_index=True,
+            )
+            if df is None or df.empty:
+                return results
+
+            idx = df.index
+            if idx.tz is None:
+                idx = idx.tz_localize("UTC").tz_convert(IST)
+            else:
+                idx = idx.tz_convert(IST)
+            df = df.copy()
+            df.index = idx
+
+            is_multi = isinstance(df.columns, pd.MultiIndex)
+            top_cols = set(df.columns.get_level_values(0)) if is_multi else set()
+
+            for yf_sym, orig_sym in yf_map.items():
+                if orig_sym in results:
+                    continue
+                try:
+                    if is_multi:
+                        if yf_sym not in top_cols:
+                            continue
+                        sub = df[yf_sym]
+                    else:
+                        sub = df
+
+                    if "Volume" not in sub.columns:
+                        continue
+                    vols = sub["Volume"].dropna()
+                    daily_orb_vols: Dict[Any, int] = {}
+                    for ts, v in vols.items():
+                        if ts.date() < today_date and dtime(9, 15) <= ts.time() < dtime(9, 30):
+                            daily_orb_vols[ts.date()] = daily_orb_vols.get(ts.date(), 0) + int(v)
+                    recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
+                    if recent_dates:
+                        avg_v = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
+                        if avg_v > 0:
+                            results[orig_sym] = round(avg_v, 2)
+                except Exception:
+                    continue
+        except Exception as exc:
+            log(f"yfinance RVOL batch warning: {exc}")
+        return results
 
     def fetch_historical_rvol_baselines(self) -> None:
         if not CONFIG["ENABLE_IN_PLAY_RANKING"]:
@@ -1113,32 +1208,50 @@ class DualStrategyEngine:
         today_date = now_ist().date()
         cache = self.paper_state.get("rvol_cache", {})
         cached_date_str = cache.get("updated_date", "")
-        cached_baselines = cache.get("baselines", {})
+        cached_baselines = dict(cache.get("baselines", {}))
+        cache_fresh = False
 
-        # Reuse cached RVOL baselines if updated within the last 6 days and all symbols are present
         if cached_date_str:
             try:
                 cached_dt = datetime.strptime(cached_date_str, "%Y-%m-%d").date()
-                if (today_date - cached_dt).days < 7 and all(
-                    sym in cached_baselines for sym in self.watchlist.values()
-                ):
-                    with self.lock:
-                        for tok, sym in self.watchlist.items():
-                            self.orb_data[tok].avg_hist_orb_volume = float(cached_baselines[sym])
-                    log(f"Loaded cached 5-day RVOL baselines from paper_state.json (updated {cached_date_str}).")
-                    return
+                cache_fresh = (today_date - cached_dt).days < 7
             except ValueError:
                 pass
 
-        from_date = (today_date - timedelta(days=14)).strftime("%Y-%m-%d")
-        to_date = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
-        lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
-
-        log(f"Fetching {lookback}-day 09:15-09:30 volume baselines for {len(self.watchlist)} stocks...")
-        new_baselines: Dict[str, float] = dict(cached_baselines)
-
+        # Reuse valid cached baselines instead of discarding all on partial failure
+        missing_tokens: Dict[str, str] = {}
         for tok, sym in self.watchlist.items():
-            for attempt in range(3):
+            if cache_fresh and sym in cached_baselines and float(cached_baselines[sym]) > 0:
+                with self.lock:
+                    self.orb_data[tok].avg_hist_orb_volume = float(cached_baselines[sym])
+            else:
+                missing_tokens[tok] = sym
+
+        if not missing_tokens:
+            log(f"Loaded all {len(self.watchlist)} cached 5-day RVOL baselines (updated {cached_date_str}).")
+            return
+
+        lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
+        log(f"Fetching {lookback}-day RVOL baselines for {len(missing_tokens)} stocks via yfinance...")
+        yf_results = self._fetch_rvol_via_yfinance(list(missing_tokens.values()), today_date, lookback)
+
+        still_missing: Dict[str, str] = {}
+        for tok, sym in missing_tokens.items():
+            if sym in yf_results:
+                with self.lock:
+                    self.orb_data[tok].avg_hist_orb_volume = yf_results[sym]
+                cached_baselines[sym] = yf_results[sym]
+            else:
+                still_missing[tok] = sym
+
+        log(f"yfinance resolved {len(yf_results)}/{len(missing_tokens)} RVOL baselines.")
+
+        # Only hit SmartAPI for symbols Yahoo didn't recognize (single pass, abort on AB1021)
+        if still_missing:
+            from_date = (today_date - timedelta(days=14)).strftime("%Y-%m-%d")
+            to_date = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
+            log(f"SmartAPI fallback for {len(still_missing)} missing RVOL symbols: {list(still_missing.values())}")
+            for tok, sym in still_missing.items():
                 try:
                     params = {
                         "exchange": "NSE",
@@ -1150,45 +1263,53 @@ class DualStrategyEngine:
                     res = self.session_mgr.smart_api.getCandleData(params)
                     msg = str((res or {}).get("message", ""))
                     if self._is_rate_limit_error(msg):
-                        raise RuntimeError(msg)
-
+                        log(f"SmartAPI rate-limited on {sym}; skipping remaining fallbacks (using 1.0x).")
+                        break
                     candles = (res or {}).get("data") or []
                     daily_orb_vols: Dict[Any, int] = {}
                     for c in candles:
                         cdt = self._parse_candle_time_ist(c[0])
                         if cdt.date() < today_date and dtime(9, 15) <= cdt.time() < dtime(9, 30):
                             daily_orb_vols[cdt.date()] = daily_orb_vols.get(cdt.date(), 0) + int(c[5])
-
                     recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
                     if recent_dates:
                         avg_vol = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
                         with self.lock:
                             self.orb_data[tok].avg_hist_orb_volume = avg_vol
-                        new_baselines[sym] = round(avg_vol, 2)
-                    time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
-                    break
+                        cached_baselines[sym] = round(avg_vol, 2)
                 except Exception as exc:
-                    if self._is_rate_limit_error(str(exc)) and attempt < 2:
-                        wait_s = 12 * (attempt + 1)
-                        log(f"RVOL rate-limited on {sym}; cooling down {wait_s}s before retry...")
-                        time.sleep(wait_s)
-                    else:
-                        log(f"RVOL baseline fetch warning for {sym}: {exc}")
-                        time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+                    log(f"SmartAPI RVOL fallback skipped for {sym}: {exc}")
+                    if self._is_rate_limit_error(str(exc)):
                         break
+                time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
 
-        if new_baselines:
+        if cached_baselines:
             self.paper_state["rvol_cache"] = {
                 "updated_date": today_date.strftime("%Y-%m-%d"),
-                "baselines": new_baselines,
+                "baselines": cached_baselines,
             }
             save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
 
-    def _backfill_single_orb(self, tok: str, orb: ORBState) -> None:
+    def _can_lock_orb_from_ws(self, orb: ORBState) -> bool:
+        return (
+            orb.first_tick_time is not None
+            and orb.first_tick_time <= dtime(9, 16)
+            and orb.tick_count >= int(CONFIG["WS_ORB_MIN_TICKS"])
+            and orb.high > 0
+            and orb.low < float("inf")
+        )
+
+    def _backfill_single_orb(self, tok: str, orb: ORBState) -> str:
+        # Primary path: lock directly from live WebSocket ticks (0 SmartAPI calls)
+        with self.lock:
+            if self._can_lock_orb_from_ws(orb):
+                orb.locked = True
+                return "WS"
+
+        # Fallback path: only used if bot started after 09:16 IST or ticks dropped
         today_dt = now_ist().date()
         today_str = today_dt.strftime("%Y-%m-%d")
-
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 params = {
                     "exchange": "NSE",
@@ -1208,7 +1329,6 @@ class DualStrategyEngine:
                     cdt = self._parse_candle_time_ist(c[0])
                     if cdt.date() == today_dt and dtime(9, 15) <= cdt.time() < dtime(9, 30):
                         valid_candles.append((cdt, c))
-
                 valid_candles.sort(key=lambda x: x[0])
 
                 if valid_candles:
@@ -1219,44 +1339,50 @@ class DualStrategyEngine:
                         orb.close_price = float(valid_candles[-1][1][4])
                         orb.orb_volume = sum(int(c[5]) for _, c in valid_candles)
                         orb.locked = True
-                    return
-                time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+                    time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+                    return "API"
             except Exception as exc:
-                if self._is_rate_limit_error(str(exc)) and attempt < 2:
-                    wait_s = 12 * (attempt + 1)
-                    log(f"ORB rate-limited on {orb.symbol}; cooling down {wait_s}s before retry...")
-                    time.sleep(wait_s)
-                elif attempt == 2:
-                    log(f"ORB backfill failed for {orb.symbol}: {exc}")
+                if self._is_rate_limit_error(str(exc)) and attempt == 0:
+                    log(f"ORB fallback rate-limited on {orb.symbol}; cooling down 6s...")
+                    time.sleep(6.0)
                 else:
-                    time.sleep(CONFIG["HIST_API_SLEEP_SEC"] * (attempt + 1))
+                    log(f"ORB fallback failed for {orb.symbol}: {exc}")
+                    break
 
         with self.lock:
             if orb.high > 0 and orb.low < float("inf"):
                 orb.locked = True
-                log(f"Using tick-accumulated ORB fallback for {orb.symbol}.")
+                log(f"Locked partial tick-accumulated ORB for {orb.symbol}.")
+                return "PARTIAL_WS"
+        return "FAILED"
 
     def finalize_orb_and_rank_watchlist(self) -> None:
         with self.lock:
             if self.orb_finalized:
                 return
 
-        log("Finalizing 15-min ORB (strictly 09:15, 09:20, 09:25 candles)...")
+        log("Finalizing 15-min ORB (WebSocket-first, SmartAPI fallback only if needed)...")
 
         if CONFIG["USE_NIFTY_REGIME_FILTER"]:
-            self._backfill_single_orb(self.nifty_token, self.nifty_orb)
+            src = self._backfill_single_orb(self.nifty_token, self.nifty_orb)
             if self.nifty_orb.locked:
                 n_mid = (self.nifty_orb.high + self.nifty_orb.low) / 2.0
                 log(
-                    f"NIFTY50 ORB Locked | High: {self.nifty_orb.high:.2f} | "
+                    f"NIFTY50 ORB Locked [{src}] | High: {self.nifty_orb.high:.2f} | "
                     f"Mid: {n_mid:.2f} | Low: {self.nifty_orb.low:.2f}"
                 )
             else:
                 log("WARNING: NIFTY50 ORB could not be locked; regime filter will fail-open.")
 
+        lock_counts = {"WS": 0, "API": 0, "PARTIAL_WS": 0, "FAILED": 0}
         for tok, orb in self.orb_data.items():
-            self._backfill_single_orb(tok, orb)
-            time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
+            src = self._backfill_single_orb(tok, orb)
+            lock_counts[src] = lock_counts.get(src, 0) + 1
+
+        log(
+            f"ORB Lock Summary | Live WS: {lock_counts['WS']} | SmartAPI Fallback: {lock_counts['API']} | "
+            f"Partial WS: {lock_counts['PARTIAL_WS']} | Failed: {lock_counts['FAILED']}"
+        )
 
         with self.lock:
             candidates: List[Tuple[str, ORBState]] = []
@@ -1580,6 +1706,22 @@ class DualStrategyEngine:
         entry_action = "BUY" if side == "LONG" else "SELL"
         est_fill = apply_slippage(live_ltp, entry_action)
         sl = self._compute_reversion_sl(side, est_fill, closed_bar)
+
+        est_qty = book.compute_position_qty(est_fill, sl)
+        if est_qty <= 0:
+            return
+        est_chg = calculate_intraday_charges(side, est_fill, live_vwap, est_qty)["total_charges"]
+        est_slip = (est_fill + live_vwap) * CONFIG["SLIPPAGE_PCT"] * est_qty
+        est_friction = est_chg + est_slip
+        expected_gross = abs(live_vwap - est_fill) * est_qty
+        if expected_gross < est_friction * CONFIG["REV_MIN_REWARD_TO_FRICTION"]:
+            self.log_skipped_signal(
+                "VWAP_REVERSION", sym, side, live_ltp, live_vwap, orb,
+                "FRICTION_HURDLE_TOO_HIGH",
+                f"target_gross=₹{expected_gross:.0f} < {CONFIG['REV_MIN_REWARD_TO_FRICTION']}x friction=₹{est_friction:.0f}",
+            )
+            return
+
         trigger = f"VWAP_{dist_from_vwap*100:+.2f}%_RSI_{rsi_val:.0f}"
         book.open_position(tok, sym, sector, side, live_ltp, sl, live_vwap, trigger, orb)
 
@@ -1729,9 +1871,11 @@ class DualStrategyEngine:
                 if CONFIG["MARKET_OPEN_TIME"] <= t_now < CONFIG["ORB_END_TIME"] and not self.nifty_orb.locked:
                     if self.nifty_orb.open_price == 0.0:
                         self.nifty_orb.open_price = ltp
+                        self.nifty_orb.first_tick_time = t_now
                     self.nifty_orb.high = max(self.nifty_orb.high, ltp)
                     self.nifty_orb.low = min(self.nifty_orb.low, ltp)
                     self.nifty_orb.close_price = ltp
+                    self.nifty_orb.tick_count += 1
                 return
 
             if tok not in self.watchlist:
@@ -1740,16 +1884,18 @@ class DualStrategyEngine:
             if t_now < CONFIG["MARKET_OPEN_TIME"] or t_now >= CONFIG["SQUARE_OFF_TIME"]:
                 return
 
-            # Pre-09:30 tick fallback accumulation + RSI candle warm-up
+            # Pre-09:30 live ORB builder + RSI candle warm-up
             if t_now < CONFIG["ORB_END_TIME"]:
                 orb = self.orb_data[tok]
                 if not orb.locked:
                     if orb.open_price == 0.0:
                         orb.open_price = ltp
+                        orb.first_tick_time = t_now
                     orb.high = max(orb.high, ltp)
                     orb.low = min(orb.low, ltp)
                     orb.close_price = ltp
                     orb.orb_volume = max(orb.orb_volume, vol)
+                    orb.tick_count += 1
                 self._update_candle_and_handle_close(tok, ltp, vwap, vol, tick_dt)
                 return
 
@@ -1900,7 +2046,8 @@ def start_background_threads(
     def watchdog_worker() -> None:
         while not engine.shutdown_event.is_set():
             if now_ist().time() >= CONFIG["SQUARE_OFF_TIME"]:
-                engine.graceful_shutdown("15:10_WATCHDOG_SQUARE_OFF", ws_holder)
+                sq_lbl = CONFIG["SQUARE_OFF_TIME"].strftime("%H:%M")
+                engine.graceful_shutdown(f"{sq_lbl}_WATCHDOG_SQUARE_OFF", ws_holder)
                 time.sleep(5)
                 os._exit(0)
             time.sleep(CONFIG["WATCHDOG_POLL_SEC"])
@@ -1923,7 +2070,8 @@ def run_websocket_with_reconnect(
 
     while not engine.shutdown_event.is_set():
         if now_ist().time() >= CONFIG["SQUARE_OFF_TIME"]:
-            engine.graceful_shutdown("15:10_AUTO_SQUARE_OFF", ws_holder)
+            sq_lbl = CONFIG["SQUARE_OFF_TIME"].strftime("%H:%M")
+            engine.graceful_shutdown(f"{sq_lbl}_AUTO_SQUARE_OFF", ws_holder)
             break
 
         try:
@@ -1989,8 +2137,9 @@ def main() -> None:
     discord_webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
 
     notifier = DiscordNotifier(discord_webhook)
+    sq_lbl = CONFIG["SQUARE_OFF_TIME"].strftime("%H:%M")
     if notifier.enabled:
-        log("Discord webhook alerts ENABLED (trade exits + circuit breakers + 15:10 EOD summary).")
+        log(f"Discord webhook alerts ENABLED (trade exits + circuit breakers + {sq_lbl} EOD summary).")
     else:
         log("DISCORD_WEBHOOK_URL not set; running with CSV + GitHub logs only.")
 
