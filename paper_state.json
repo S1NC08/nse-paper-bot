@@ -1,0 +1,48 @@
+{
+  "last_session_date": "2026-12-21",
+  "rvol_cache": {
+    "updated_date": "2026-12-21",
+    "baselines": {
+      "ADANIENT": 199071.0,
+      "TRENT": 62044.6,
+      "BAJFINANCE": 574175.8,
+      "DLF": 172867.8,
+      "INDIGO": 121642.8,
+      "JSWSTEEL": 97328.4,
+      "ETERNAL": 2061394.8,
+      "AXISBANK": 528548.8,
+      "TATASTEEL": 2019319.0,
+      "HINDALCO": 443237.0,
+      "BEL": 849202.4,
+      "TMCV": 398293.6,
+      "DIXON": 29103.2,
+      "VOLTAS": 44087.0,
+      "POLYCAB": 22924.4,
+      "FEDERALBNK": 381721.4
+    }
+  },
+  "strategies": {
+    "ORB": {
+      "starting_capital": 100000.0,
+      "current_balance": 99666.07,
+      "sessions_completed": 1,
+      "cumulative_trades": 4,
+      "cumulative_wins": 2,
+      "cumulative_losses": 2,
+      "cumulative_net_pnl": -333.93,
+      "cumulative_charges": 235.01,
+      "cumulative_slippage": 132.86
+    },
+    "VWAP_REVERSION": {
+      "starting_capital": 100000.0,
+      "current_balance": 99976.98,
+      "sessions_completed": 1,
+      "cumulative_trades": 4,
+      "cumulative_wins": 2,
+      "cumulative_losses": 2,
+      "cumulative_net_pnl": -23.02,
+      "cumulative_charges": 234.7,
+      "cumulative_slippage": 130.02
+    }
+  }
+}
