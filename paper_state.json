@@ -1,8 +1,31 @@
 {
   "last_session_date": "",
   "rvol_cache": {
-    "updated_date": "",
-    "baselines": {}
+    "updated_date": "2026-12-22",
+    "baselines": {
+      "TMPV": 340266.2,
+      "ADANIENT": 11451117.4,
+      "TRENT": 40273.8,
+      "BAJFINANCE": 166274.4,
+      "SBIN": 405511.8,
+      "DLF": 58197.2,
+      "INDIGO": 49348.8,
+      "JSWSTEEL": 44280.2,
+      "ETERNAL": 1010629.0,
+      "AXISBANK": 297262.0,
+      "TATASTEEL": 952778.2,
+      "HINDALCO": 254117.4,
+      "BEL": 415877.0,
+      "TMCV": 170281.2,
+      "BHEL": 783740.4,
+      "DIXON": 14183.0,
+      "VOLTAS": 21716.8,
+      "POLYCAB": 9386.2,
+      "PERSISTENT": 12923.0,
+      "INDHOTEL": 103334.6,
+      "ASHOKLEY": 832885.0,
+      "FEDERALBNK": 128467.6
+    }
   },
   "strategies": {
     "ORB": {
