@@ -17,6 +17,7 @@ import json
 import math
 import os
 import signal
+import statistics
 import sys
 import tempfile
 import threading
@@ -39,7 +40,8 @@ CONFIG: Dict[str, Any] = {
     "INITIAL_CAPITAL": 100_000.0,
     "RISK_PER_TRADE_PCT": 0.01,            # 1.0% of current strategy balance risked per trade
     "MAX_NOTIONAL_PCT_PER_STOCK": 0.33,    # Max 33% of current balance per slot (~₹33k at ₹1L)
-    "MAX_TOTAL_NOTIONAL_PCT": 0.75,        # Cap total concurrent open notional at 75% of equity
+    "MAX_TOTAL_NOTIONAL_PCT": 0.99,        # 3 equal 33% slots (avoids starving Slot #3 into stubs)
+    "MIN_NOTIONAL_PER_TRADE": 18_000.0,    # Skip small leftover slots where flat brokerage hurts
     "USE_MIS_LEVERAGE": False,             # Set True to enable intraday MIS margin multiplier
     "MIS_LEVERAGE_MULTIPLIER": 5.0,
     "MAX_OPEN_POSITIONS": 3,               # 3 concurrent slots per strategy
@@ -109,9 +111,13 @@ CONFIG: Dict[str, Any] = {
     },
     "ENABLE_IN_PLAY_RANKING": True,
     "TOP_N_IN_PLAY": 10,                   # ORB focuses on top 10 ranked stocks; REV scans all 23
-    "RVOL_LOOKBACK_DAYS": 5,               # Prior trading days for 09:15-09:30 average volume
+    "RVOL_LOOKBACK_DAYS": 5,               # Prior trading days for 09:15-09:30 median volume
 
-    # --- Session Timings (IST) ---
+    # --- Session Timings & Market Holidays (IST) ---
+    "NSE_HOLIDAYS": {
+        "2026-12-25",  # Christmas
+        "2027-01-26",  # Republic Day
+    },
     "MARKET_OPEN_TIME": dtime(9, 15),
     "ORB_END_TIME": dtime(9, 30),
     "ORB_BACKFILL_DELAY_SEC": 5,           # Wait until 09:30:05 before locking ORB
@@ -135,6 +141,7 @@ CONFIG: Dict[str, Any] = {
     "SL_MIN_PCT": 0.0050,                  # Clamp initial ORB SL distance >= 0.50%
     "SL_MAX_PCT": 0.0120,                  # Clamp initial ORB SL distance <= 1.20%
     "BREAKEVEN_TRIGGER_R": 1.0,            # Move ORB SL to breakeven (+ buffer) at +1.0R
+    "BREAKEVEN_SLIPPAGE_MULTIPLIER": 1.5,  # Cushion breakeven SL for tick-gap + exit slippage
     "TRAIL_TRIGGER_R": 1.5,                # Start dynamic trailing stop above +1.5R
     "TRAIL_PCT": 0.0065,                   # Trail 0.65% behind running high/low
     "TRAIL_EXIT_ON_VWAP_CROSS": True,      # While trailing, exit on confirmed candle cross of VWAP
@@ -194,6 +201,7 @@ CONFIG: Dict[str, Any] = {
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STRATEGIES = ("ORB", "VWAP_REVERSION")
+RVOL_CACHE_METHOD = "median"
 
 TRADE_CSV_FIELDS = [
     "session_date",
@@ -263,6 +271,8 @@ def init_yfinance_cache() -> None:
 class DiscordNotifier:
     def __init__(self, webhook_url: str) -> None:
         self.webhook_url = webhook_url.strip()
+        self._threads: List[threading.Thread] = []
+        self._tlock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -278,7 +288,7 @@ class DiscordNotifier:
                 data=data,
                 headers={
                     "Content-Type": "application/json",
-                    "User-Agent": "AngelPaperBot/2.2",
+                    "User-Agent": "AngelPaperBot/2.4",
                 },
                 method="POST",
             )
@@ -290,7 +300,22 @@ class DiscordNotifier:
     def send_async(self, payload: Dict[str, Any]) -> None:
         if not self.enabled:
             return
-        threading.Thread(target=self._post, args=(payload,), daemon=True).start()
+        t = threading.Thread(target=self._post, args=(payload,), daemon=True)
+        with self._tlock:
+            self._threads = [th for th in self._threads if th.is_alive()]
+            self._threads.append(t)
+        t.start()
+
+    def flush(self, timeout: float = 10.0) -> None:
+        """Wait for pending async embeds (e.g., 15:00 exits) before sending EOD summary."""
+        deadline = time.monotonic() + timeout
+        with self._tlock:
+            pending = list(self._threads)
+        for th in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            th.join(timeout=remaining)
 
     def send_sync(self, payload: Dict[str, Any]) -> None:
         self._post(payload)
@@ -385,6 +410,7 @@ def default_state() -> Dict[str, Any]:
         "last_session_date": "",
         "rvol_cache": {
             "updated_date": "",
+            "method": "",
             "baselines": {},
         },
         "orb_cache": {
@@ -421,6 +447,7 @@ def load_paper_state(path: str) -> Dict[str, Any]:
         base["last_session_date"] = str(loaded.get("last_session_date", ""))
         if isinstance(loaded.get("rvol_cache"), dict):
             base["rvol_cache"]["updated_date"] = str(loaded["rvol_cache"].get("updated_date", ""))
+            base["rvol_cache"]["method"] = str(loaded["rvol_cache"].get("method", ""))
             if isinstance(loaded["rvol_cache"].get("baselines"), dict):
                 base["rvol_cache"]["baselines"] = loaded["rvol_cache"]["baselines"]
         if isinstance(loaded.get("orb_cache"), dict):
@@ -738,7 +765,7 @@ class StrategyBook:
         qty_by_risk = math.floor(risk_rupees / sl_dist)
 
         leverage = CONFIG["MIS_LEVERAGE_MULTIPLIER"] if CONFIG["USE_MIS_LEVERAGE"] else 1.0
-        max_total_cap = active_capital * float(CONFIG.get("MAX_TOTAL_NOTIONAL_PCT", 1.0)) * leverage
+        max_total_cap = active_capital * float(CONFIG.get("MAX_TOTAL_NOTIONAL_PCT", 0.99)) * leverage
         used_notional = sum(p.entry_fill * p.qty for p in self.positions.values())
         free_buying_power = max(0.0, max_total_cap - used_notional)
 
@@ -746,7 +773,11 @@ class StrategyBook:
         usable_notional = min(per_stock_cap, free_buying_power)
         qty_by_notional = math.floor(usable_notional / entry_fill)
 
-        return max(0, min(qty_by_risk, qty_by_notional))
+        qty = max(0, min(qty_by_risk, qty_by_notional))
+        min_notional = float(CONFIG.get("MIN_NOTIONAL_PER_TRADE", 0.0))
+        if qty > 0 and (qty * entry_fill) < min_notional:
+            return 0
+        return qty
 
     def check_common_entry_guards(
         self,
@@ -829,7 +860,8 @@ class StrategyBook:
         if qty <= 0:
             self.engine.log_skipped_signal(
                 self.name, sym, side, raw_price, vwap, orb,
-                "INSUFFICIENT_BUYING_POWER_OR_QTY", f"entry={entry_fill}, sl={sl}",
+                "INSUFFICIENT_BUYING_POWER_OR_MIN_NOTIONAL",
+                f"entry={entry_fill}, sl={sl}, min_notional={CONFIG.get('MIN_NOTIONAL_PER_TRADE', 0):.0f}",
             )
             return
 
@@ -1148,7 +1180,7 @@ class DualStrategyEngine:
         return CONFIG["SECTOR_MAP"].get(symbol.upper(), "OTHER")
 
     # -------------------------------------------------------------------------
-    # Zero-SmartAPI RVOL Fetcher & WS -> Cache -> yfinance -> SmartAPI ORB Lock
+    # Zero-SmartAPI Median RVOL Fetcher & WS -> Cache -> yfinance -> SmartAPI ORB
     # -------------------------------------------------------------------------
     def _parse_candle_time_ist(self, ts_str: str) -> datetime:
         dt = datetime.fromisoformat(ts_str)
@@ -1173,7 +1205,7 @@ class DualStrategyEngine:
         return out
 
     def _fetch_rvol_via_yfinance(self, symbols: List[str], today_date: Any, lookback: int) -> Dict[str, float]:
-        """Serialized yfinance 5m batch fetch (no SQLite lock, no delisted alias noise)."""
+        """Serialized yfinance 5m batch fetch using median 09:15-09:30 volume (outlier-safe)."""
         results: Dict[str, float] = {}
         yf_map: Dict[str, str] = {f"{sym}.NS": sym for sym in symbols}
         if not yf_map:
@@ -1215,9 +1247,9 @@ class DualStrategyEngine:
                             daily_orb_vols[ts.date()] = daily_orb_vols.get(ts.date(), 0) + int(v)
                     recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
                     if recent_dates:
-                        avg_v = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
-                        if avg_v > 0:
-                            results[orig_sym] = round(avg_v, 2)
+                        med_v = float(statistics.median(daily_orb_vols[d] for d in recent_dates))
+                        if med_v > 0:
+                            results[orig_sym] = round(med_v, 2)
                 except Exception:
                     continue
         except Exception as exc:
@@ -1306,10 +1338,11 @@ class DualStrategyEngine:
         today_date = now_ist().date()
         cache = self.paper_state.get("rvol_cache", {})
         cached_date_str = cache.get("updated_date", "")
-        cached_baselines = dict(cache.get("baselines", {}))
+        cached_method = cache.get("method", "")
+        cached_baselines = dict(cache.get("baselines", {})) if cached_method == RVOL_CACHE_METHOD else {}
         cache_fresh = False
 
-        if cached_date_str:
+        if cached_date_str and cached_method == RVOL_CACHE_METHOD:
             try:
                 cached_dt = datetime.strptime(cached_date_str, "%Y-%m-%d").date()
                 cache_fresh = (today_date - cached_dt).days < 7
@@ -1325,11 +1358,14 @@ class DualStrategyEngine:
                 missing_tokens[tok] = sym
 
         if not missing_tokens:
-            log(f"Loaded all {len(self.watchlist)} cached 5-day RVOL baselines (updated {cached_date_str}).")
+            log(
+                f"Loaded all {len(self.watchlist)} cached {CONFIG['RVOL_LOOKBACK_DAYS']}-day "
+                f"median RVOL baselines (updated {cached_date_str})."
+            )
             return
 
         lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
-        log(f"Fetching {lookback}-day RVOL baselines for {len(missing_tokens)} stocks via yfinance...")
+        log(f"Fetching {lookback}-day median RVOL baselines for {len(missing_tokens)} stocks via yfinance...")
         yf_results = self._fetch_rvol_via_yfinance(list(missing_tokens.values()), today_date, lookback)
 
         still_missing: Dict[str, str] = {}
@@ -1341,7 +1377,7 @@ class DualStrategyEngine:
             else:
                 still_missing[tok] = sym
 
-        log(f"yfinance resolved {len(yf_results)}/{len(missing_tokens)} RVOL baselines.")
+        log(f"yfinance resolved {len(yf_results)}/{len(missing_tokens)} median RVOL baselines.")
 
         if still_missing:
             from_date = (today_date - timedelta(days=14)).strftime("%Y-%m-%d")
@@ -1369,10 +1405,10 @@ class DualStrategyEngine:
                             daily_orb_vols[cdt.date()] = daily_orb_vols.get(cdt.date(), 0) + int(c[5])
                     recent_dates = sorted(daily_orb_vols.keys())[-lookback:]
                     if recent_dates:
-                        avg_vol = sum(daily_orb_vols[d] for d in recent_dates) / len(recent_dates)
+                        med_vol = float(statistics.median(daily_orb_vols[d] for d in recent_dates))
                         with self.lock:
-                            self.orb_data[tok].avg_hist_orb_volume = avg_vol
-                        cached_baselines[sym] = round(avg_vol, 2)
+                            self.orb_data[tok].avg_hist_orb_volume = med_vol
+                        cached_baselines[sym] = round(med_vol, 2)
                 except Exception as exc:
                     log(f"SmartAPI RVOL fallback skipped for {sym}: {exc}")
                     if self._is_rate_limit_error(str(exc)):
@@ -1382,6 +1418,7 @@ class DualStrategyEngine:
         if cached_baselines:
             self.paper_state["rvol_cache"] = {
                 "updated_date": today_date.strftime("%Y-%m-%d"),
+                "method": RVOL_CACHE_METHOD,
                 "baselines": cached_baselines,
             }
             save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
@@ -1574,12 +1611,13 @@ class DualStrategyEngine:
         for orb in self.orb_data.values():
             if orb.locked and orb.high > 0 and orb.low < float("inf"):
                 new_cached_stocks[orb.symbol] = self._serialize_orb(orb)
-        self.paper_state["orb_cache"] = {
-            "date": today_str,
-            "nifty": self._serialize_orb(self.nifty_orb) if self.nifty_orb.locked else cached_nifty,
-            "stocks": new_cached_stocks,
-        }
-        save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
+        if new_cached_stocks or self.nifty_orb.locked:
+            self.paper_state["orb_cache"] = {
+                "date": today_str,
+                "nifty": self._serialize_orb(self.nifty_orb) if self.nifty_orb.locked else cached_nifty,
+                "stocks": new_cached_stocks,
+            }
+            save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
 
         with self.lock:
             candidates: List[Tuple[str, ORBState]] = []
@@ -1805,7 +1843,10 @@ class DualStrategyEngine:
 
         if r_mult >= CONFIG["BREAKEVEN_TRIGGER_R"] and pos.stage == "INITIAL":
             est = calculate_intraday_charges(pos.side, pos.entry_fill, pos.entry_fill, pos.qty)
-            buffer_per_share = (est["total_charges"] / pos.qty) + (pos.entry_fill * CONFIG["SLIPPAGE_PCT"])
+            slip_mult = float(CONFIG.get("BREAKEVEN_SLIPPAGE_MULTIPLIER", 1.5))
+            buffer_per_share = (est["total_charges"] / pos.qty) + (
+                pos.entry_fill * CONFIG["SLIPPAGE_PCT"] * slip_mult
+            )
             if pos.side == "LONG":
                 be_sl = round(min(pos.entry_fill + buffer_per_share, ltp - 0.05), 2)
                 if be_sl > pos.sl:
@@ -1917,6 +1958,11 @@ class DualStrategyEngine:
 
         est_qty = book.compute_position_qty(est_fill, sl)
         if est_qty <= 0:
+            self.log_skipped_signal(
+                "VWAP_REVERSION", sym, side, live_ltp, live_vwap, orb,
+                "INSUFFICIENT_BUYING_POWER_OR_MIN_NOTIONAL",
+                f"entry={est_fill}, sl={sl}, min_notional={CONFIG.get('MIN_NOTIONAL_PER_TRADE', 0):.0f}",
+            )
             return
         est_chg = calculate_intraday_charges(side, est_fill, live_vwap, est_qty)["total_charges"]
         est_slip = (est_fill + live_vwap) * CONFIG["SLIPPAGE_PCT"] * est_qty
@@ -1959,7 +2005,10 @@ class DualStrategyEngine:
                 )
                 if progress >= CONFIG["REV_BE_PROGRESS_PCT"]:
                     est = calculate_intraday_charges(pos.side, pos.entry_fill, pos.entry_fill, pos.qty)
-                    buffer_per_share = (est["total_charges"] / pos.qty) + (pos.entry_fill * CONFIG["SLIPPAGE_PCT"])
+                    slip_mult = float(CONFIG.get("BREAKEVEN_SLIPPAGE_MULTIPLIER", 1.5))
+                    buffer_per_share = (est["total_charges"] / pos.qty) + (
+                        pos.entry_fill * CONFIG["SLIPPAGE_PCT"] * slip_mult
+                    )
                     if pos.side == "LONG":
                         be_sl = round(min(pos.entry_fill + buffer_per_share, ltp - 0.05), 2)
                         if be_sl > pos.sl:
@@ -2125,32 +2174,36 @@ class DualStrategyEngine:
             for book in self.books.values():
                 book.square_off_all(reason)
 
-    def _update_and_persist_state(self, reason: str) -> Dict[str, Dict[str, Any]]:
+    def _update_and_persist_state(self, reason: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
         today_str = now_ist().strftime("%Y-%m-%d")
         summaries: Dict[str, Dict[str, Any]] = {}
-        is_new_session = (self.paper_state.get("last_session_date") != today_str) and (
-            reason != "STARTED_AFTER_SQUARE_OFF"
+        had_live_session = bool(self.latest_ticks)
+        is_new_session = (
+            had_live_session
+            and self.paper_state.get("last_session_date") != today_str
+            and reason != "STARTED_AFTER_SQUARE_OFF"
         )
 
         for name, book in self.books.items():
             metrics = book.compute_daily_metrics()
             summaries[name] = metrics
-            st = self.paper_state["strategies"][name]
-            st["current_balance"] = round(book.current_equity, 2)
-            st["cumulative_trades"] += metrics["total"]
-            st["cumulative_wins"] += metrics["wins"]
-            st["cumulative_losses"] += metrics["losses"]
-            st["cumulative_net_pnl"] = round(st["cumulative_net_pnl"] + metrics["net_pnl"], 2)
-            st["cumulative_charges"] = round(st["cumulative_charges"] + metrics["charges"], 2)
-            st["cumulative_slippage"] = round(st["cumulative_slippage"] + metrics["slippage"], 2)
-            if is_new_session:
-                st["sessions_completed"] += 1
+            if had_live_session and reason != "STARTED_AFTER_SQUARE_OFF":
+                st = self.paper_state["strategies"][name]
+                st["current_balance"] = round(book.current_equity, 2)
+                st["cumulative_trades"] += metrics["total"]
+                st["cumulative_wins"] += metrics["wins"]
+                st["cumulative_losses"] += metrics["losses"]
+                st["cumulative_net_pnl"] = round(st["cumulative_net_pnl"] + metrics["net_pnl"], 2)
+                st["cumulative_charges"] = round(st["cumulative_charges"] + metrics["charges"], 2)
+                st["cumulative_slippage"] = round(st["cumulative_slippage"] + metrics["slippage"], 2)
+                if is_new_session:
+                    st["sessions_completed"] += 1
 
-        if reason != "STARTED_AFTER_SQUARE_OFF":
+        if had_live_session and reason != "STARTED_AFTER_SQUARE_OFF":
             self.paper_state["last_session_date"] = today_str
             save_paper_state(CONFIG["STATE_FILE"], self.paper_state)
 
-        return summaries
+        return summaries, had_live_session
 
     def print_daily_scoreboard(self, summaries: Dict[str, Dict[str, Any]]) -> None:
         orb = summaries["ORB"]
@@ -2196,15 +2249,18 @@ class DualStrategyEngine:
         self.square_off_all(reason)
 
         with self.lock:
-            summaries = self._update_and_persist_state(reason)
+            summaries, had_live_session = self._update_and_persist_state(reason)
             self.print_daily_scoreboard(summaries)
 
-        if reason != "STARTED_AFTER_SQUARE_OFF":
+        if had_live_session and reason != "STARTED_AFTER_SQUARE_OFF":
+            self.notifier.flush(timeout=10.0)
             self.notifier.notify_eod_summary(
                 now_ist().strftime("%Y-%m-%d"),
                 summaries,
                 self.paper_state,
             )
+        elif not had_live_session and reason != "STARTED_AFTER_SQUARE_OFF":
+            log("No live market ticks received (likely NSE holiday); skipped session increment & EOD Discord summary.")
 
         if ws_holder and ws_holder.get("sws") is not None:
             try:
@@ -2326,6 +2382,12 @@ def run_websocket_with_reconnect(
 # ENTRYPOINT
 # =============================================================================
 def main() -> None:
+    now = now_ist()
+    today_str = now.strftime("%Y-%m-%d")
+    if today_str in CONFIG.get("NSE_HOLIDAYS", set()) or now.weekday() >= 5:
+        log(f"NSE closed on {today_str} (holiday/weekend). Exiting cleanly.")
+        return
+
     init_yfinance_cache()
 
     api_key = os.environ["API_KEY"]
