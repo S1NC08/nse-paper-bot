@@ -1,7 +1,7 @@
 {
-  "last_session_date": "",
+  "last_session_date": "2026-12-23",
   "rvol_cache": {
-    "updated_date": "2026-12-22",
+    "updated_date": "2026-12-23",
     "baselines": {
       "TMPV": 340266.2,
       "ADANIENT": 11451117.4,
@@ -24,31 +24,205 @@
       "PERSISTENT": 12923.0,
       "INDHOTEL": 103334.6,
       "ASHOKLEY": 832885.0,
-      "FEDERALBNK": 128467.6
+      "FEDERALBNK": 128467.6,
+      "M&M": 60163.6
+    }
+  },
+  "orb_cache": {
+    "date": "2026-12-23",
+    "nifty": {
+      "open": 25406.2,
+      "high": 25448.05,
+      "low": 25354.9,
+      "close": 25443.25,
+      "volume": 0
+    },
+    "stocks": {
+      "TMPV": {
+        "open": 249.0,
+        "high": 251.1,
+        "low": 248.35,
+        "close": 251.05,
+        "volume": 499731
+      },
+      "ADANIENT": {
+        "open": 2265.2,
+        "high": 2276.3,
+        "low": 2258.4,
+        "close": 2272.8,
+        "volume": 148649
+      },
+      "TRENT": {
+        "open": 3225.2,
+        "high": 3272.0,
+        "low": 3220.1,
+        "close": 3262.2,
+        "volume": 44246
+      },
+      "BAJFINANCE": {
+        "open": 1058.4,
+        "high": 1072.9,
+        "low": 1057.0,
+        "close": 1071.8,
+        "volume": 666573
+      },
+      "SBIN": {
+        "open": 1086.2,
+        "high": 1088.2,
+        "low": 1079.4,
+        "close": 1084.2,
+        "volume": 537287
+      },
+      "DLF": {
+        "open": 784.7,
+        "high": 785.6,
+        "low": 780.1,
+        "close": 782.65,
+        "volume": 191983
+      },
+      "M&M": {
+        "open": 3470.0,
+        "high": 3489.0,
+        "low": 3450.2,
+        "close": 3487.8,
+        "volume": 102176
+      },
+      "INDIGO": {
+        "open": 5412.0,
+        "high": 5434.0,
+        "low": 5351.0,
+        "close": 5365.0,
+        "volume": 134797
+      },
+      "JSWSTEEL": {
+        "open": 1313.7,
+        "high": 1313.7,
+        "low": 1307.7,
+        "close": 1310.8,
+        "volume": 26406
+      },
+      "ETERNAL": {
+        "open": 396.0,
+        "high": 398.9,
+        "low": 396.0,
+        "close": 398.1,
+        "volume": 1409746
+      },
+      "AXISBANK": {
+        "open": 1395.4,
+        "high": 1403.5,
+        "low": 1389.4,
+        "close": 1401.1,
+        "volume": 342506
+      },
+      "TATASTEEL": {
+        "open": 159.75,
+        "high": 160.43,
+        "low": 159.37,
+        "close": 159.97,
+        "volume": 930329
+      },
+      "HINDALCO": {
+        "open": 919.8,
+        "high": 923.45,
+        "low": 915.45,
+        "close": 917.8,
+        "volume": 201575
+      },
+      "BEL": {
+        "open": 425.1,
+        "high": 426.2,
+        "low": 423.55,
+        "close": 423.95,
+        "volume": 1005869
+      },
+      "TMCV": {
+        "open": 402.0,
+        "high": 406.5,
+        "low": 402.0,
+        "close": 404.25,
+        "volume": 256866
+      },
+      "BHEL": {
+        "open": 443.6,
+        "high": 451.2,
+        "low": 443.3,
+        "close": 449.5,
+        "volume": 692291
+      },
+      "DIXON": {
+        "open": 12602.0,
+        "high": 12688.0,
+        "low": 12545.0,
+        "close": 12565.0,
+        "volume": 36124
+      },
+      "VOLTAS": {
+        "open": 1185.4,
+        "high": 1190.0,
+        "low": 1174.1,
+        "close": 1187.9,
+        "volume": 42074
+      },
+      "POLYCAB": {
+        "open": 7241.5,
+        "high": 7277.5,
+        "low": 7203.5,
+        "close": 7265.0,
+        "volume": 20408
+      },
+      "PERSISTENT": {
+        "open": 6325.5,
+        "high": 6368.5,
+        "low": 6282.0,
+        "close": 6312.0,
+        "volume": 21976
+      },
+      "INDHOTEL": {
+        "open": 882.2,
+        "high": 889.85,
+        "low": 880.0,
+        "close": 888.15,
+        "volume": 103405
+      },
+      "ASHOKLEY": {
+        "open": 141.85,
+        "high": 142.71,
+        "low": 141.73,
+        "close": 142.02,
+        "volume": 1048857
+      },
+      "FEDERALBNK": {
+        "open": 336.0,
+        "high": 336.9,
+        "low": 335.05,
+        "close": 335.8,
+        "volume": 296814
+      }
     }
   },
   "strategies": {
     "ORB": {
       "starting_capital": 100000.0,
-      "current_balance": 100000.0,
-      "sessions_completed": 0,
-      "cumulative_trades": 0,
-      "cumulative_wins": 0,
-      "cumulative_losses": 0,
-      "cumulative_net_pnl": 0.0,
-      "cumulative_charges": 0.0,
-      "cumulative_slippage": 0.0
+      "current_balance": 99521.9,
+      "sessions_completed": 1,
+      "cumulative_trades": 5,
+      "cumulative_wins": 2,
+      "cumulative_losses": 3,
+      "cumulative_net_pnl": -478.1,
+      "cumulative_charges": 263.65,
+      "cumulative_slippage": 127.95
     },
     "VWAP_REVERSION": {
       "starting_capital": 100000.0,
-      "current_balance": 100000.0,
-      "sessions_completed": 0,
-      "cumulative_trades": 0,
-      "cumulative_wins": 0,
-      "cumulative_losses": 0,
-      "cumulative_net_pnl": 0.0,
-      "cumulative_charges": 0.0,
-      "cumulative_slippage": 0.0
+      "current_balance": 99801.61,
+      "sessions_completed": 1,
+      "cumulative_trades": 5,
+      "cumulative_wins": 1,
+      "cumulative_losses": 4,
+      "cumulative_net_pnl": -198.39,
+      "cumulative_charges": 258.68,
+      "cumulative_slippage": 131.56
     }
   }
 }
