@@ -16,6 +16,7 @@ from datetime import datetime, time as dtime, timedelta, timezone
 import json
 import math
 import os
+import queue
 import signal
 import statistics
 import sys
@@ -112,6 +113,7 @@ CONFIG: Dict[str, Any] = {
     "ENABLE_IN_PLAY_RANKING": True,
     "TOP_N_IN_PLAY": 10,                   # ORB focuses on top 10 ranked stocks; REV scans all 23
     "RVOL_LOOKBACK_DAYS": 5,               # Prior trading days for 09:15-09:30 median volume
+    "RVOL_CACHE_TTL_DAYS": 1,              # Refresh median RVOL baselines once per trading day
 
     # --- Session Timings & Market Holidays (IST) ---
     "NSE_HOLIDAYS": {
@@ -266,13 +268,22 @@ def init_yfinance_cache() -> None:
 
 
 # =============================================================================
-# DISCORD WEBHOOK NOTIFIER (ZERO EXTRA DEPENDENCIES)
+# DISCORD WEBHOOK NOTIFIER (FIFO-ORDERED, ZERO EXTRA DEPENDENCIES)
 # =============================================================================
 class DiscordNotifier:
+    """Sequential FIFO webhook dispatcher so simultaneous exits always post in order."""
+
     def __init__(self, webhook_url: str) -> None:
         self.webhook_url = webhook_url.strip()
-        self._threads: List[threading.Thread] = []
-        self._tlock = threading.Lock()
+        self._queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        if self.enabled:
+            self._worker = threading.Thread(
+                target=self._worker_loop,
+                name="DiscordWebhookWorker",
+                daemon=True,
+            )
+            self._worker.start()
 
     @property
     def enabled(self) -> bool:
@@ -281,43 +292,63 @@ class DiscordNotifier:
     def _post(self, payload: Dict[str, Any]) -> None:
         if not self.enabled:
             return
-        try:
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                self.webhook_url,
-                data=data,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "AngelPaperBot/2.4",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                resp.read()
-        except Exception as exc:
-            log(f"Discord webhook warning: {exc}")
+        data = json.dumps(payload).encode("utf-8")
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    self.webhook_url,
+                    data=data,
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": "AngelPaperBot/2.5",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    resp.read()
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt == 0:
+                    retry_after = 1.0
+                    try:
+                        body = json.loads(exc.read().decode("utf-8"))
+                        retry_after = float(body.get("retry_after", 1.0))
+                    except Exception:
+                        pass
+                    time.sleep(min(max(retry_after, 0.25), 5.0))
+                    continue
+                log(f"Discord webhook HTTP warning ({exc.code}): {exc.reason}")
+                return
+            except Exception as exc:
+                log(f"Discord webhook warning: {exc}")
+                return
+
+    def _worker_loop(self) -> None:
+        while True:
+            payload = self._queue.get()
+            try:
+                self._post(payload)
+                time.sleep(0.25)  # Preserve display order & avoid webhook burst limits
+            finally:
+                self._queue.task_done()
 
     def send_async(self, payload: Dict[str, Any]) -> None:
         if not self.enabled:
             return
-        t = threading.Thread(target=self._post, args=(payload,), daemon=True)
-        with self._tlock:
-            self._threads = [th for th in self._threads if th.is_alive()]
-            self._threads.append(t)
-        t.start()
+        self._queue.put(payload)
 
-    def flush(self, timeout: float = 10.0) -> None:
-        """Wait for pending async embeds (e.g., 15:00 exits) before sending EOD summary."""
+    def flush(self, timeout: float = 15.0) -> None:
+        """Wait for all queued embeds (e.g., 15:00 exits) to finish in FIFO order."""
+        if not self.enabled:
+            return
         deadline = time.monotonic() + timeout
-        with self._tlock:
-            pending = list(self._threads)
-        for th in pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            th.join(timeout=remaining)
+        while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
 
     def send_sync(self, payload: Dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        self.flush(timeout=15.0)
         self._post(payload)
 
     def notify_trade_exit(self, rec: Dict[str, Any], running_balance: float) -> None:
@@ -1340,12 +1371,13 @@ class DualStrategyEngine:
         cached_date_str = cache.get("updated_date", "")
         cached_method = cache.get("method", "")
         cached_baselines = dict(cache.get("baselines", {})) if cached_method == RVOL_CACHE_METHOD else {}
+        ttl_days = max(1, int(CONFIG.get("RVOL_CACHE_TTL_DAYS", 1)))
         cache_fresh = False
 
         if cached_date_str and cached_method == RVOL_CACHE_METHOD:
             try:
                 cached_dt = datetime.strptime(cached_date_str, "%Y-%m-%d").date()
-                cache_fresh = (today_date - cached_dt).days < 7
+                cache_fresh = (today_date - cached_dt).days < ttl_days
             except ValueError:
                 pass
 
@@ -1367,6 +1399,7 @@ class DualStrategyEngine:
         lookback = CONFIG["RVOL_LOOKBACK_DAYS"]
         log(f"Fetching {lookback}-day median RVOL baselines for {len(missing_tokens)} stocks via yfinance...")
         yf_results = self._fetch_rvol_via_yfinance(list(missing_tokens.values()), today_date, lookback)
+        refreshed_count = len(yf_results)
 
         still_missing: Dict[str, str] = {}
         for tok, sym in missing_tokens.items():
@@ -1395,7 +1428,7 @@ class DualStrategyEngine:
                     res = self.session_mgr.smart_api.getCandleData(params)
                     msg = str((res or {}).get("message", ""))
                     if self._is_rate_limit_error(msg):
-                        log(f"SmartAPI rate-limited on {sym}; skipping remaining fallbacks (using 1.0x).")
+                        log(f"SmartAPI rate-limited on {sym}; skipping remaining fallbacks.")
                         break
                     candles = (res or {}).get("data") or []
                     daily_orb_vols: Dict[Any, int] = {}
@@ -1409,13 +1442,22 @@ class DualStrategyEngine:
                         with self.lock:
                             self.orb_data[tok].avg_hist_orb_volume = med_vol
                         cached_baselines[sym] = round(med_vol, 2)
+                        refreshed_count += 1
                 except Exception as exc:
                     log(f"SmartAPI RVOL fallback skipped for {sym}: {exc}")
                     if self._is_rate_limit_error(str(exc)):
                         break
                 time.sleep(CONFIG["HIST_API_SLEEP_SEC"])
 
-        if cached_baselines:
+            # Preserve prior cached baseline if both yfinance and SmartAPI missed a symbol
+            for tok, sym in still_missing.items():
+                with self.lock:
+                    if self.orb_data[tok].avg_hist_orb_volume <= 0 and sym in cached_baselines:
+                        prev_val = float(cached_baselines[sym])
+                        if prev_val > 0:
+                            self.orb_data[tok].avg_hist_orb_volume = prev_val
+
+        if cached_baselines and refreshed_count > 0:
             self.paper_state["rvol_cache"] = {
                 "updated_date": today_date.strftime("%Y-%m-%d"),
                 "method": RVOL_CACHE_METHOD,
@@ -2253,7 +2295,7 @@ class DualStrategyEngine:
             self.print_daily_scoreboard(summaries)
 
         if had_live_session and reason != "STARTED_AFTER_SQUARE_OFF":
-            self.notifier.flush(timeout=10.0)
+            self.notifier.flush(timeout=15.0)
             self.notifier.notify_eod_summary(
                 now_ist().strftime("%Y-%m-%d"),
                 summaries,
