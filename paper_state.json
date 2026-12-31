@@ -1,229 +1,229 @@
 {
-  "last_session_date": "2026-12-30",
+  "last_session_date": "2026-12-31",
   "rvol_cache": {
-    "updated_date": "2026-12-30",
+    "updated_date": "2026-12-31",
     "method": "median",
     "baselines": {
-      "TMPV": 262979.0,
-      "ADANIENT": 139946.0,
+      "TMPV": 286750.0,
+      "ADANIENT": 109078.0,
       "TRENT": 23184.0,
-      "BAJFINANCE": 90117.0,
-      "SBIN": 252519.0,
+      "BAJFINANCE": 93819.0,
+      "SBIN": 196017.0,
       "DLF": 37361.0,
       "M&M": 54374.0,
-      "INDIGO": 22742.0,
-      "JSWSTEEL": 22816.0,
+      "INDIGO": 38688.0,
+      "JSWSTEEL": 25692.0,
       "ETERNAL": 470337.0,
       "AXISBANK": 104477.0,
       "TATASTEEL": 649713.0,
-      "HINDALCO": 122210.0,
+      "HINDALCO": 90602.0,
       "BEL": 400792.0,
       "TMCV": 67264.0,
-      "BHEL": 207015.0,
-      "DIXON": 14101.0,
+      "BHEL": 240314.0,
+      "DIXON": 14182.0,
       "VOLTAS": 15912.0,
       "POLYCAB": 8562.0,
-      "PERSISTENT": 8107.0,
-      "INDHOTEL": 51752.0,
-      "ASHOKLEY": 483963.0,
-      "FEDERALBNK": 101929.0
+      "PERSISTENT": 6227.0,
+      "INDHOTEL": 54012.0,
+      "ASHOKLEY": 723225.0,
+      "FEDERALBNK": 68436.0
     }
   },
   "orb_cache": {
-    "date": "2026-12-30",
+    "date": "2026-12-31",
     "nifty": {
-      "open": 25321.7,
-      "high": 25468.4,
-      "low": 25285.8,
-      "close": 25435.25,
+      "open": 25111.85,
+      "high": 25144.05,
+      "low": 25046.0,
+      "close": 25123.85,
       "volume": 0
     },
     "stocks": {
       "TMPV": {
-        "open": 247.85,
-        "high": 250.6,
-        "low": 247.25,
-        "close": 250.15,
-        "volume": 1168335
+        "open": 245.5,
+        "high": 245.5,
+        "low": 241.8,
+        "close": 243.2,
+        "volume": 1457256
       },
       "ADANIENT": {
-        "open": 2257.2,
-        "high": 2277.9,
-        "low": 2250.0,
-        "close": 2274.0,
-        "volume": 157521
+        "open": 2236.0,
+        "high": 2238.5,
+        "low": 2218.0,
+        "close": 2229.8,
+        "volume": 170793
       },
       "TRENT": {
-        "open": 3291.9,
-        "high": 3362.0,
-        "low": 3286.0,
-        "close": 3355.9,
-        "volume": 276988
+        "open": 3322.2,
+        "high": 3322.2,
+        "low": 3272.7,
+        "close": 3277.0,
+        "volume": 38369
       },
       "BAJFINANCE": {
-        "open": 1083.0,
-        "high": 1104.5,
-        "low": 1083.0,
-        "close": 1101.6,
-        "volume": 538660
+        "open": 1092.3,
+        "high": 1095.3,
+        "low": 1076.8,
+        "close": 1088.4,
+        "volume": 787377
       },
       "SBIN": {
-        "open": 1087.8,
-        "high": 1091.5,
-        "low": 1084.6,
-        "close": 1089.8,
-        "volume": 403629
+        "open": 1074.0,
+        "high": 1081.1,
+        "low": 1071.8,
+        "close": 1078.5,
+        "volume": 327203
       },
       "DLF": {
-        "open": 781.2,
-        "high": 791.1,
-        "low": 781.2,
-        "close": 787.2,
-        "volume": 169138
+        "open": 775.0,
+        "high": 775.0,
+        "low": 768.65,
+        "close": 771.65,
+        "volume": 108971
       },
       "M&M": {
-        "open": 3454.1,
-        "high": 3497.8,
-        "low": 3448.0,
-        "close": 3485.1,
-        "volume": 147451
+        "open": 3406.0,
+        "high": 3406.0,
+        "low": 3350.6,
+        "close": 3377.9,
+        "volume": 110247
       },
       "INDIGO": {
-        "open": 5362.0,
-        "high": 5428.0,
-        "low": 5347.5,
-        "close": 5413.5,
-        "volume": 157820
+        "open": 5345.0,
+        "high": 5357.0,
+        "low": 5325.5,
+        "close": 5356.0,
+        "volume": 38988
       },
       "JSWSTEEL": {
-        "open": 1311.3,
-        "high": 1326.6,
-        "low": 1311.3,
-        "close": 1323.5,
-        "volume": 139479
+        "open": 1297.5,
+        "high": 1307.3,
+        "low": 1296.9,
+        "close": 1307.0,
+        "volume": 104274
       },
       "ETERNAL": {
-        "open": 412.35,
-        "high": 415.45,
-        "low": 411.75,
-        "close": 413.15,
-        "volume": 2302160
+        "open": 413.5,
+        "high": 413.5,
+        "low": 407.4,
+        "close": 408.95,
+        "volume": 1198857
       },
       "AXISBANK": {
-        "open": 1396.5,
-        "high": 1409.1,
-        "low": 1395.3,
-        "close": 1405.0,
-        "volume": 198738
+        "open": 1399.9,
+        "high": 1399.9,
+        "low": 1387.8,
+        "close": 1395.8,
+        "volume": 237389
       },
       "TATASTEEL": {
-        "open": 158.3,
-        "high": 159.98,
-        "low": 158.1,
-        "close": 159.39,
-        "volume": 1614509
+        "open": 155.37,
+        "high": 157.1,
+        "low": 154.84,
+        "close": 156.99,
+        "volume": 2358934
       },
       "HINDALCO": {
-        "open": 903.2,
-        "high": 906.2,
-        "low": 901.75,
-        "close": 902.25,
-        "volume": 197298
+        "open": 891.0,
+        "high": 914.7,
+        "low": 891.0,
+        "close": 914.25,
+        "volume": 1582314
       },
       "BEL": {
-        "open": 399.7,
-        "high": 404.4,
-        "low": 399.7,
-        "close": 403.9,
-        "volume": 739879
+        "open": 401.2,
+        "high": 401.2,
+        "low": 394.35,
+        "close": 397.35,
+        "volume": 676194
       },
       "TMCV": {
-        "open": 394.0,
-        "high": 398.0,
-        "low": 391.3,
-        "close": 397.25,
-        "volume": 444360
+        "open": 385.2,
+        "high": 386.25,
+        "low": 380.7,
+        "close": 381.65,
+        "volume": 382586
       },
       "BHEL": {
-        "open": 453.9,
-        "high": 455.8,
-        "low": 453.35,
-        "close": 454.1,
-        "volume": 453334
+        "open": 433.05,
+        "high": 438.9,
+        "low": 433.05,
+        "close": 437.8,
+        "volume": 1465433
       },
       "DIXON": {
-        "open": 10908.0,
-        "high": 11388.0,
-        "low": 10650.0,
-        "close": 10862.0,
-        "volume": 819962
+        "open": 11499.0,
+        "high": 11499.0,
+        "low": 11319.0,
+        "close": 11393.0,
+        "volume": 71523
       },
       "VOLTAS": {
-        "open": 1136.3,
-        "high": 1150.1,
-        "low": 1133.2,
-        "close": 1148.8,
-        "volume": 41104
+        "open": 1097.7,
+        "high": 1097.7,
+        "low": 1043.1,
+        "close": 1053.5,
+        "volume": 376225
       },
       "POLYCAB": {
-        "open": 7089.5,
-        "high": 7139.0,
-        "low": 7075.0,
-        "close": 7115.0,
-        "volume": 19550
+        "open": 7158.5,
+        "high": 7394.5,
+        "low": 7150.0,
+        "close": 7394.5,
+        "volume": 715094
       },
       "PERSISTENT": {
-        "open": 6087.0,
-        "high": 6170.0,
-        "low": 6087.0,
-        "close": 6115.0,
-        "volume": 18568
+        "open": 6151.0,
+        "high": 6162.5,
+        "low": 6070.0,
+        "close": 6102.0,
+        "volume": 24945
       },
       "INDHOTEL": {
-        "open": 912.6,
-        "high": 919.7,
-        "low": 912.6,
-        "close": 918.65,
-        "volume": 242233
+        "open": 909.85,
+        "high": 916.15,
+        "low": 898.65,
+        "close": 915.2,
+        "volume": 415163
       },
       "ASHOKLEY": {
-        "open": 135.13,
-        "high": 136.9,
-        "low": 134.73,
-        "close": 136.71,
-        "volume": 1664315
+        "open": 131.5,
+        "high": 131.91,
+        "low": 130.93,
+        "close": 131.55,
+        "volume": 1404196
       },
       "FEDERALBNK": {
-        "open": 335.65,
-        "high": 339.15,
-        "low": 335.65,
-        "close": 338.05,
-        "volume": 237341
+        "open": 342.2,
+        "high": 342.7,
+        "low": 338.95,
+        "close": 341.65,
+        "volume": 768175
       }
     }
   },
   "strategies": {
     "ORB": {
       "starting_capital": 100000.0,
-      "current_balance": 99538.62,
-      "sessions_completed": 5,
-      "cumulative_trades": 27,
-      "cumulative_wins": 12,
-      "cumulative_losses": 15,
-      "cumulative_net_pnl": -461.38,
-      "cumulative_charges": 1552.94,
-      "cumulative_slippage": 835.98
+      "current_balance": 98429.26,
+      "sessions_completed": 6,
+      "cumulative_trades": 34,
+      "cumulative_wins": 15,
+      "cumulative_losses": 19,
+      "cumulative_net_pnl": -1570.74,
+      "cumulative_charges": 1959.48,
+      "cumulative_slippage": 1051.5
     },
     "VWAP_REVERSION": {
       "starting_capital": 100000.0,
-      "current_balance": 98333.64,
-      "sessions_completed": 5,
-      "cumulative_trades": 14,
-      "cumulative_wins": 4,
+      "current_balance": 98922.28,
+      "sessions_completed": 6,
+      "cumulative_trades": 17,
+      "cumulative_wins": 7,
       "cumulative_losses": 10,
-      "cumulative_net_pnl": -1666.36,
-      "cumulative_charges": 778.62,
-      "cumulative_slippage": 399.64
+      "cumulative_net_pnl": -1077.72,
+      "cumulative_charges": 949.69,
+      "cumulative_slippage": 482.53
     }
   }
 }
